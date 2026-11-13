@@ -1,0 +1,12 @@
+# Dependency pin for the fee splitter, the same pin as the holder canister.
+#
+# These two versions are inputs to the produced module hash, and not only through the
+# code they contribute: moc derives the numeric type-disambiguation suffixes in the
+# `motoko:stable-types` custom section from the paths it is given for the files defining
+# each stable type, which include `.mops/<pkg>@<version>/`. `mops sources` gives them
+# relative to the project root, so the checkout directory does not matter; changing a
+# version, or resolving a package from another place (a global cache), changes the module
+# hash without changing a line of source. See build/BUILD.md.
+[dependencies]
+core = "2.4.0"
+sha2 = "0.1.9"

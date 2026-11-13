@@ -1,0 +1,365 @@
+// Version: 1.0.0
+type Account__153935503 = {owner : Principal; subaccount : ?Blob};
+type Data__503332031<K, V> =
+  {var count : Nat__710901222; kvs : [var ?(K, V)]};
+type EllCoeff__243714886 =
+  {c0 : Fp2M__235250306; c1 : Fp2M__235250306; c2 : Fp2M__235250306};
+type Fp2M__235250306 = {c0 : Nat; c1 : Nat};
+type G1__349431015 = {#inf; #pt : {x : Nat; y : Nat}};
+type G2Prepared__9415979 =
+  {ellCoeffs : [EllCoeff__243714886]; infinity : Bool};
+type Internal__925683650<K, V> =
+  {children : [var ?Node__240238336<K, V>]; data : Data__503332031<K, V>};
+type Leaf__782810962<K, V> = {data : Data__503332031<K, V>};
+type List__369247913<T> =
+  {
+    var blockIndex : Nat__710901222;
+    var blocks : [var [var ?T]];
+    var elementIndex : Nat__710901222
+  };
+type List__635498568<T> = List__369247913<T>;
+type Nat__710901222 = Nat__920180692;
+type Nat__920180692 = Nat;
+type Node__240238336<K, V> =
+  {#internal : Internal__925683650<K, V>; #leaf : Leaf__782810962<K, V>};
+type NoteShape__143607153 =
+  {ephemeral_key_len : Nat; note_ciphertext_len : Nat};
+type OutputRecord__752382695 =
+  {commitment : Blob; ephemeral_key : Blob; note_ciphertext : Blob};
+type PendingPrepaid__126341362 =
+  {
+    attempts : Nat;
+    caller : Principal;
+    intent_id : Blob;
+    ledger_tip_before : Nat;
+    op :
+      {
+        #deposit :
+          {transfer_args : TransferFromArgs__944931313; value : Nat64};
+        #withdraw :
+          {
+            reserved : Nat;
+            source : {#balance; #revenue; #sweep; #treasury};
+            transfer_args : TransferArg__864023267
+          }
+      }
+  };
+type PendingShield__442392759 =
+  {
+    anchor_before : Blob;
+    attempts : Nat;
+    base_epoch : Nat;
+    caller : Principal;
+    intent_id : Blob;
+    ledger_tip_before : Nat;
+    next_tree : TreeState__1005531692;
+    output : OutputRecord__752382695;
+    root_after : Blob;
+    transfer_args : TransferFromArgs__944931313;
+    value : Nat64;
+    verifier_outcome : Text
+  };
+type PendingUnshield__965601127 =
+  {
+    anchor_before : Blob;
+    attempts : Nat;
+    base_epoch : Nat;
+    caller : Principal;
+    intent_id : Blob;
+    ledger_tip_before : Nat;
+    next_tree : TreeState__1005531692;
+    nullifier_1 : Blob;
+    nullifier_2 : Blob;
+    output_1 : OutputRecord__752382695;
+    output_2 : OutputRecord__752382695;
+    pool_debit : Nat;
+    public_value : Nat64;
+    recipient_binding : Blob;
+    root_after : Blob;
+    transfer_args : TransferArg__864023267;
+    verifier_outcome : Text
+  };
+type Pir2RepairPhase__420362428 =
+  {
+    #chain_replay : {next : Nat; upto : Nat};
+    #zeroing : {offset : Nat64; shard : Nat}
+  };
+type Pir2Repair__860242498 =
+  {from_shard : Nat; last_shard : Nat; phase : Pir2RepairPhase__420362428};
+type PreparedUnshield__170094189 =
+  {
+    encoded_1 : Blob;
+    encoded_2 : Blob;
+    hash_1 : Blob;
+    hash_2 : Blob;
+    intent_id : Blob;
+    position_1 : Nat
+  };
+type PreparedVk__929590837 =
+  {
+    alphaNeg : G1__349431015;
+    betaPrep : G2Prepared__9415979;
+    deltaPrep : G2Prepared__9415979;
+    gammaAbc : [G1__349431015];
+    gammaPrep : G2Prepared__9415979
+  };
+type Region__337547576 = Region__387902757;
+type Region__387902757 = Region;
+type TransferArg__864023267 =
+  {
+    amount : Nat;
+    created_at_time : ?Nat64;
+    fee : ?Nat;
+    from_subaccount : ?Blob;
+    memo : ?Blob;
+    to : Account__153935503
+  };
+type TransferFromArgs__944931313 =
+  {
+    amount : Nat;
+    created_at_time : ?Nat64;
+    fee : ?Nat;
+    from : Account__153935503;
+    memo : ?Blob;
+    spender_subaccount : ?Blob;
+    to : Account__153935503
+  };
+type TreeState__1005531692 =
+  {filled : [Text]; next_index : Nat64; root : Text};
+actor {
+  stable AUDIT_BYTES_PER_CHUNK : Nat;
+  stable AUDIT_CHUNK_FAILURE_LIMIT : Nat;
+  stable AUDIT_INDEX_PER_CHUNK : Nat64;
+  stable AUDIT_INSTRUCTIONS_PER_CHUNK : Nat64;
+  stable AUDIT_NOTES_PER_CHUNK : Nat;
+  stable AUDIT_SET_RESTART_LIMIT : Nat;
+  stable AUDIT_SLOTS_PER_CHUNK : Nat64;
+  stable BIT_SHIFTS : [Nat];
+  stable CANONICALITY_SLOTS_PER_CALL : Nat64;
+  stable ENCODING_VERSION : Nat;
+  stable INTENT_ATTEMPT_LIMIT : Nat;
+  stable INTENT_TIMEOUT_NS : Nat64;
+  stable LWE_DIMENSION : Nat;
+  stable MAX_BLOCKS_PER_CALL : Nat;
+  stable PIR2_BACKFILL_PER_TICK : Nat;
+  stable PIR2_CHAIN_REPLAY_PER_CHUNK : Nat;
+  stable PIR2_FOLD_FAILURE_LIMIT : Nat;
+  stable PIR2_ZERO_BYTES_PER_CHUNK : Nat64;
+  stable PIR_LWE_MAX_NOTES : Nat;
+  stable RECORD_BITS : Nat;
+  stable SCAN_DEPTH_LIMIT : Nat;
+  stable SCAN_PAGE : Nat;
+  stable SCAN_PAGE_LIMIT : Nat;
+  stable SCAN_VISIT_LIMIT : Nat;
+  stable STABLE_LAYOUT_VERSION : Nat;
+  stable VK_PREPARE_INSTR_CEILING : Nat;
+  stable VK_PREPARE_INSTR_INTERCEPT : Nat;
+  stable VK_PREPARE_INSTR_PER_HEX_CHAR : Nat;
+  stable var administrator : ?Principal;
+  stable var audit_chunk_retries : Nat;
+  stable var audit_cursor : Nat;
+  stable var audit_detect_chain : Blob;
+  stable var audit_detect_covered : Nat;
+  stable audit_detect_frontier : {stack : List__635498568<Blob>};
+  stable var audit_epoch : Nat;
+  stable var audit_expected_parent : ?Blob;
+  stable var audit_last_chunk_at : ?Nat64;
+  stable var audit_last_completed_at : ?Nat64;
+  stable var audit_log_captured_entries : Nat64;
+  stable var audit_log_captured_offset : Nat64;
+  stable var audit_log_expected_offset : Nat64;
+  stable var audit_phase :
+    {
+      #log_index;
+      #notes;
+      #set_nullifiers;
+      #set_roots;
+      #set_shields;
+      #set_unshields;
+      #tail
+    };
+  stable var audit_set_captured_capacity : Nat64;
+  stable var audit_set_captured_count : Nat64;
+  stable var audit_set_captured_cursor : Nat64;
+  stable var audit_set_captured_puts : Nat;
+  stable var audit_set_captured_table : Nat64;
+  stable var audit_set_observed : Nat64;
+  stable var audit_set_restarts : Nat;
+  stable var audit_state :
+    {#fail : {code : Text; index : Nat}; #pass; #running};
+  stable var claim_envelopes_required : Bool;
+  stable claim_log :
+    {
+      var data_offset : Nat64;
+      data_region : Region__337547576;
+      var entry_count : Nat64;
+      index_region : Region__337547576;
+      var initialized : Bool
+    };
+  stable var compact_instructions : Nat64;
+  stable completed_prepaid_intents :
+    {var root : Node__240238336<Blob, ()>; var size : Nat__710901222};
+  stable completed_shield_intents :
+    {
+      var capacity : Nat64;
+      var entry_count : Nat64;
+      var initialized : Bool;
+      var next_offset : Nat64;
+      region : Region__337547576;
+      var table_offset : Nat64
+    };
+  stable completed_unshield_intents :
+    {
+      var capacity : Nat64;
+      var entry_count : Nat64;
+      var initialized : Bool;
+      var next_offset : Nat64;
+      region : Region__337547576;
+      var table_offset : Nat64
+    };
+  stable var configure_prepare_instructions : Nat64;
+  stable var configuring : Bool;
+  stable var deposit_vk_hex : Text;
+  stable var deposit_vk_prepared : ?PreparedVk__929590837;
+  stable var detect_chain_enabled : Bool;
+  stable detect_chain_state :
+    {
+      boundaries : List__635498568<Blob>;
+      var chain : Blob;
+      var count : Nat;
+      var covered : Nat;
+      var root : Blob
+    };
+  stable var detect_rebuild_active : Bool;
+  stable detect_rebuild_boundaries :
+    {
+      var blockIndex : Nat__710901222;
+      var blocks : [var [var ?Blob]];
+      var elementIndex : Nat__710901222
+    };
+  stable var detect_rebuild_chain : Blob;
+  stable var detect_rebuild_covered : Nat;
+  stable var detect_rebuild_cursor : Nat;
+  stable var detect_rebuild_error : ?Text;
+  stable detect_rebuild_frontier : {stack : List__635498568<Blob>};
+  stable var detect_rebuild_retries : Nat;
+  stable var epoch : Nat;
+  stable var finalize_frontier_mismatch_count : Nat;
+  stable var finalize_frontier_mismatch_last : ?Blob;
+  stable var forged_cooldown_until : Int;
+  stable var forged_failures_total : Nat;
+  stable var forged_guard :
+    {cooldown_seconds : Nat; threshold : Nat; window_seconds : Nat};
+  stable var forged_in_window : Nat;
+  stable var forged_trips : Nat;
+  stable var forged_window_start : Int;
+  stable var guard_code : ?Text;
+  stable var guard_epoch : Nat;
+  stable historical_roots :
+    {
+      var capacity : Nat64;
+      var entry_count : Nat64;
+      var initialized : Bool;
+      var next_offset : Nat64;
+      region : Region__337547576;
+      var table_offset : Nat64
+    };
+  stable var history_adapter_id : ?Principal;
+  stable icp_scan_cursor :
+    {var root : Node__240238336<Blob, Nat>; var size : Nat__710901222};
+  stable var intent_publish_salt : Blob;
+  stable var last_block_hash : ?Blob;
+  stable note_log :
+    {
+      var data_offset : Nat64;
+      data_region : Region__337547576;
+      var entry_count : Nat64;
+      index_region : Region__337547576;
+      var initialized : Bool
+    };
+  stable var note_log_chain_digest : Blob;
+  stable var note_root : Blob;
+  stable var note_shape : ?NoteShape__143607153;
+  stable var nullifiers_fold_digest : Blob;
+  stable var nullifiers_put_counter : Nat;
+  stable var pending_prepaid : ?PendingPrepaid__126341362;
+  stable var pending_shield : ?PendingShield__442392759;
+  stable var pending_unshield : ?PendingUnshield__965601127;
+  stable var pending_unshield_prepaid_debit : Nat;
+  stable var pending_unshield_prepared : ?PreparedUnshield__170094189;
+  stable var pending_unshield_protocol_fee : Nat;
+  stable var pir2_backfill_cursor : Nat;
+  stable var pir2_backfilling : Bool;
+  stable var pir2_fold_backoff_until : Nat64;
+  stable var pir2_fold_retries : Nat;
+  stable var pir2_fold_terminal : Bool;
+  stable var pir2_fold_trap_streak : Nat;
+  stable var pir2_last_chunk_instructions : Nat64;
+  stable var pir2_last_fold_error : ?Text;
+  stable var pir2_repair : ?Pir2Repair__860242498;
+  stable pir2_state :
+    {
+      var boundary_count : Nat;
+      c_region : Region__337547576;
+      var chain : Blob;
+      d_region : Region__337547576;
+      var enabled : Bool;
+      h_region : Region__337547576;
+      var initialized : Bool;
+      var record_count : Nat;
+      var shard_size : Nat
+    };
+  stable var pool_subaccount : ?Blob;
+  stable var pool_value : Nat;
+  stable var postupgrade_heap_after : Nat;
+  stable var postupgrade_heap_before : Nat;
+  stable var postupgrade_instructions : Nat64;
+  stable prepaid_fee_balances :
+    {var root : Node__240238336<Principal, Nat>; var size : Nat__710901222};
+  stable var prepaid_fee_enabled : Bool;
+  stable var prepaid_fee_rate : Nat;
+  stable var prepaid_fee_revenue : Nat;
+  stable prepaid_fee_subaccount : Blob;
+  stable var prepaid_fee_total : Nat;
+  stable var protocol_fee_recipient : ?Account__153935503;
+  stable var protocol_fee_revenue : Nat;
+  stable var protocol_send_fee : Nat;
+  stable var protocol_treasury_balance : Nat;
+  stable var protocol_unshield_bps : Nat;
+  stable var roots_fold_digest : Blob;
+  stable var roots_put_counter : Nat;
+  stable var shields_fold_digest : Blob;
+  stable var shields_put_counter : Nat;
+  stable spent_nullifiers :
+    {
+      var capacity : Nat64;
+      var entry_count : Nat64;
+      var initialized : Bool;
+      var next_offset : Nat64;
+      region : Region__337547576;
+      var table_offset : Nat64
+    };
+  stable stable_layout_version : Nat;
+  stable var state_quarantine : Bool;
+  stable var state_quarantine_values : [Text];
+  stable var test_fail_after_token_once : Bool;
+  stable var test_hooks_sealed : Bool;
+  stable var test_pir2_fold_trap_remaining : Nat;
+  stable var test_reject_token_call_once : Bool;
+  stable var token_configuring : Bool;
+  stable var token_history_icp : Bool;
+  stable var token_ledger_id : ?Principal;
+  stable var transfer_statement_version : Nat;
+  stable var transfer_vk_hex : Text;
+  stable var transfer_vk_prepared : ?PreparedVk__929590837;
+  stable var transparent_ledger_decimals : Nat8;
+  stable var transparent_ledger_fee : Nat;
+  stable var tree_frontier_enabled : Bool;
+  stable var tree_oracle_id : ?Principal;
+  stable var tree_state : ?TreeState__1005531692;
+  stable var unshields_fold_digest : Blob;
+  stable var unshields_put_counter : Nat;
+  stable var verifier_id : ?Principal;
+  stable var vk_epoch : Nat64;
+  stable var vk_frozen_anchor : ?Blob
+};

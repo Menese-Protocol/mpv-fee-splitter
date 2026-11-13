@@ -1,0 +1,53 @@
+diff --git a/src/Main.mo b/src/Main.mo
+index ed17b0b..4ae0d86 100644
+--- a/src/Main.mo
++++ b/src/Main.mo
+@@ -923,6 +923,18 @@ persistent actor ZkLedger {
+     switch (administrator) { case (?value) Principal.equal(value, caller); case null false }
+   };
+ 
++  /// Who may move protocol fees along their one route (revenue -> this ledger's treasury
++  /// subaccount -> the recipient set by set_protocol_fee): the administrator, or the owner of
++  /// that recipient account, so a fee splitter the DAO controls can collect its own fees. The
++  /// recipient's owner can neither choose a destination nor touch user money: the destination is
++  /// the administrator's, and both calls move only protocol revenue and treasury. Never the
++  /// anonymous principal, whatever the recipient says.
++  func mayCollectProtocolFees(caller : Principal) : Bool {
++    if (isAdministrator(caller)) return true;
++    if (Principal.isAnonymous(caller)) return false;
++    switch (protocol_fee_recipient) { case (?r) Principal.equal(r.owner, caller); case null false }
++  };
++
+   func tokenActor() : TransferLedger {
+     switch (token_ledger_id) {
+       case (?id) actor (Principal.toText(id));
+@@ -5503,24 +5515,24 @@ persistent actor ZkLedger {
+   };
+ 
+   /// Move `amount` of protocol revenue from the pool account into the ledger's own treasury
+-  /// subaccount. Administrator only. `amount + token fee` is reserved from revenue up front and the
++  /// subaccount. The administrator or the fee recipient's owner (mayCollectProtocolFees). `amount + token fee` is reserved from revenue up front and the
+   /// treasury is credited when the token block is observed; the move rides the crash-safe intent
+   /// rail (memo = intent id, block-verified, resumable through resume_prepaid). Sweep in batches:
+   /// each sweep is one public token transfer that shows only a total.
+   public shared ({ caller }) func protocol_fee_sweep(amount : Nat64, createdAt : Nat64) : async Result<Nat> {
+     switch (guardRejection()) { case (?message) return #err(message); case null {} };
+-    if (not isAdministrator(caller)) return #err("REJECT:not-administrator");
++    if (not mayCollectProtocolFees(caller)) return #err("REJECT:not-administrator");
+     if (not tokenConfigured()) return #err("REJECT:token-unconfigured");
+     if (pending_prepaid != null) return #err("REJECT:pending-prepaid-mutation");
+     if (amount == 0) return #err("REJECT:protocol-zero-value");
+     await prepaidPayout(caller, #sweep, protocolTreasuryAccount(), amount, createdAt)
+   };
+ 
+-  /// Pay `amount` out of the treasury to the recipient fixed by set_protocol_fee. Administrator
+-  /// only; same rail and reservation discipline as the sweep.
++  /// Pay `amount` out of the treasury to the recipient fixed by set_protocol_fee. The
++  /// administrator or the recipient's owner; same rail and reservation discipline as the sweep.
+   public shared ({ caller }) func protocol_treasury_withdraw(amount : Nat64, createdAt : Nat64) : async Result<Nat> {
+     switch (guardRejection()) { case (?message) return #err(message); case null {} };
+-    if (not isAdministrator(caller)) return #err("REJECT:not-administrator");
++    if (not mayCollectProtocolFees(caller)) return #err("REJECT:not-administrator");
+     if (not tokenConfigured()) return #err("REJECT:token-unconfigured");
+     if (pending_prepaid != null) return #err("REJECT:pending-prepaid-mutation");
+     if (amount == 0) return #err("REJECT:protocol-zero-value");

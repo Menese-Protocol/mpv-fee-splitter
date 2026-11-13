@@ -1,0 +1,6 @@
+.dfx/
+.mops/
+build/*.json
+build/*.wasm
+build/test/
+canister_ids.json
