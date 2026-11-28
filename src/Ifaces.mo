@@ -46,6 +46,26 @@ module {
     #TemporarilyUnavailable;
     #GenericError : { error_code : Nat; message : Text };
   };
+  public type TransferFromArg = {
+    spender_subaccount : ?Blob;
+    from : Account;
+    to : Account;
+    amount : Nat;
+    fee : ?Nat;
+    memo : ?Blob;
+    created_at_time : ?Nat64;
+  };
+  public type TransferFromError = {
+    #BadFee : { expected_fee : Nat };
+    #BadBurn : { min_burn_amount : Nat };
+    #InsufficientFunds : { balance : Nat };
+    #InsufficientAllowance : { allowance : Nat };
+    #TooOld;
+    #CreatedInFuture : { ledger_time : Nat64 };
+    #Duplicate : { duplicate_of : Nat };
+    #TemporarilyUnavailable;
+    #GenericError : { error_code : Nat; message : Text };
+  };
   public type Ledger = actor {
     icrc1_balance_of : shared query Account -> async Nat;
     icrc1_fee : shared query () -> async Nat;
@@ -53,6 +73,7 @@ module {
     icrc1_minting_account : shared query () -> async ?Account;
     icrc2_approve : shared ApproveArg -> async { #Ok : Nat; #Err : ApproveError };
     icrc2_allowance : shared query { account : Account; spender : Account } -> async { allowance : Nat; expires_at : ?Nat64 };
+    icrc2_transfer_from : shared TransferFromArg -> async { #Ok : Nat; #Err : TransferFromError };
   };
 
   // ── The shielded ledgers (zk_ledger: protocol fee rail) ───────────────────────────
@@ -64,6 +85,33 @@ module {
     transparent_ledger_fee : Nat;
     treasury : Nat;
   };
+  /// What the campaign reads of a pool's protocol fee status: what the pool account holds at
+  /// rest (its value and its unswept revenue), and the treasury account its sweeps go to.
+  public type PoolCustody = actor {
+    protocol_fee_status : shared query () -> async { pool_custody_at_rest : Nat; treasury_account : Account };
+  };
+
+  /// The NNS ICP index (rs/ledger_suite/icp/index/index.did): an account's transactions,
+  /// newest first, from `start` (exclusive) back; with the account's balance and its oldest
+  /// transaction, all from the same state.
+  public type IndexTx = { id : Nat64; transaction : { operation : T.IndexOperation; timestamp : ?{ timestamp_nanos : Nat64 } } };
+  public type IcpIndex = actor {
+    get_account_transactions : shared query { account : Account; start : ?Nat; max_results : Nat } -> async {
+      #Ok : { balance : Nat64; transactions : [IndexTx]; oldest_tx_id : ?Nat64 };
+      #Err : { message : Text };
+    };
+    status : shared query () -> async { num_blocks_synced : Nat64 };
+    ledger_id : shared query () -> async Principal;
+  };
+  /// The ICP ledger's own blocks (ledger.did `query_blocks`): only the time of each is read.
+  public type IcpBlocks = actor {
+    query_blocks : shared query { start : Nat64; length : Nat64 } -> async {
+      chain_length : Nat64;
+      first_block_index : Nat64;
+      blocks : [{ timestamp : { timestamp_nanos : Nat64 } }];
+    };
+  };
+
   public type ZkLedger = actor {
     protocol_fee_status : shared query () -> async ProtocolFeeStatus;
     protocol_fee_sweep : shared (Nat64, Nat64) -> async { #ok : Nat; #err : Text };
@@ -71,6 +119,40 @@ module {
     resume_prepaid : shared () -> async { #ok : Nat; #err : Text };
     /// The token ledger this shielded ledger holds; the rest of the record is not read.
     atomicity_status : shared query () -> async { token_ledger : ?Principal };
+  };
+
+  /// The shielded ledger's deposit path (zk_ledger `shield` / `resume_shield`), used by the
+  /// deposit campaign. The deposit proof's public inputs are the commitment and the value only.
+  public type DepositArgs = {
+    client_nonce : Blob;
+    commitment : Blob;
+    created_at_time : Nat64;
+    ephemeral_key : Blob;
+    from_subaccount : ?Blob;
+    note_ciphertext : Blob;
+    proof_hex : Text;
+    value : Nat64;
+    /// The free path's work (the pools' hardening release, ProofGate.mo). The splitter pays for
+    /// its proof checks instead, so it always sends null; a pool without the field ignores it.
+    work : ?Blob;
+  };
+  public type MutationResult = { outcome : Text; verifier_outcome : Text; pool_value : Nat };
+  public type ShieldedPool = actor {
+    shield : shared DepositArgs -> async MutationResult;
+    resume_shield : shared () -> async MutationResult;
+    get_note_shape : shared query () -> async ?{ ephemeral_key_len : Nat; note_ciphertext_len : Nat };
+    /// The pool's own status; the splitter reads only the value it holds for its notes.
+    status : shared query () -> async { pool_value : Nat };
+    /// The price, in cycles, of one paid proof check (the hardening release). The release
+    /// before it answers this method too, with no `settings` (its guard is a cool-down and
+    /// does not charge): the field is optional here so that reply decodes, as null.
+    forged_proof_guard_status : shared query () -> async { settings : ?{ verify_price : Nat64 } };
+  };
+
+  /// The account a shielded ledger folds into its holders' backing (the private holders' share
+  /// is paid there). A ledger that does not answer it cannot be set as a yield destination.
+  public type YieldPool = actor {
+    yield_account : shared query () -> async Account;
   };
 
   // ── Management canister ───────────────────────────────────────────────────────────

@@ -4,3 +4,5 @@ build/*.json
 build/*.wasm
 build/test/
 canister_ids.json
+verification/**/target/
+__pycache__/

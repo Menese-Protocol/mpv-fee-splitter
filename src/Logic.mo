@@ -6,6 +6,7 @@ import Blob "mo:core/Blob";
 import Nat "mo:core/Nat";
 import Nat8 "mo:core/Nat8";
 import Nat64 "mo:core/Nat64";
+import Int "mo:core/Int";
 import Int32 "mo:core/Int32";
 import Principal "mo:core/Principal";
 import Text "mo:core/Text";
@@ -33,19 +34,20 @@ module {
   // ── Shares ─────────────────────────────────────────────────────────────────────────
 
   public func sharesRefusal(s : T.Shares) : ?Text {
-    if (s.stakersBps + s.buybackBps + s.daoBps + s.votersBps != BPS) {
+    if (s.stakersBps + s.buybackBps + s.daoBps + s.votersBps + s.shieldedBps != BPS) {
       return ?"shares must add up to 10,000 basis points";
     };
     null;
   };
 
-  /// Split `amount` into the four shares. The three fixed routes round down and the stakers
-  /// take the rest, so the four add up to `amount` exactly.
-  public func split(amount : Nat, s : T.Shares) : { stakers : Nat; buyback : Nat; dao : Nat; voters : Nat } {
+  /// Split `amount` into the five shares. The four fixed routes round down and the stakers
+  /// take the rest, so the five add up to `amount` exactly.
+  public func split(amount : Nat, s : T.Shares) : { stakers : Nat; buyback : Nat; dao : Nat; voters : Nat; shielded : Nat } {
     let buyback = amount * s.buybackBps / BPS;
     let dao = amount * s.daoBps / BPS;
     let voters = amount * s.votersBps / BPS;
-    { stakers = amount - buyback - dao - voters; buyback; dao; voters };
+    let shielded = amount * s.shieldedBps / BPS;
+    { stakers = amount - buyback - dao - voters - shielded; buyback; dao; voters; shielded };
   };
 
   /// Distribute `pool` across `weights` pro rata, rounding each part down. Returns the parts
@@ -417,5 +419,362 @@ module {
       t #= Text.fromChar(digits[n / 16]) # Text.fromChar(digits[n % 16]);
     };
     t;
+  };
+
+  // ── The deposit campaign ─────────────────────────────────────────────────────────
+
+  /// A 32-byte subaccount: the domain text, zero-padded, with `index` in the last 8 bytes
+  /// (big-endian). Distinct domains and indexes never collide, and none is the default account.
+  public func taggedSubaccount(domain : Text, index : Nat) : Blob {
+    let d = Blob.toArray(Text.encodeUtf8(domain));
+    Blob.fromArray(Array.tabulate<Nat8>(32, func(i) {
+      if (i < 24) { if (i < d.size()) d[i] else 0 } else Nat8.fromNat((index / (256 ** (31 - i))) % 256);
+    }));
+  };
+  public func campaignBudgetSubaccount() : Blob { taggedSubaccount("mpv-campaign-budget", 0) };
+  public func campaignSeatSubaccount(seat : Nat) : Blob { taggedSubaccount("mpv-campaign-seat", seat) };
+
+  /// The `client_nonce` of a seat's shield call: one per seat, note (0 deposit, 1 bonus) and
+  /// try, so two different intents never share one.
+  public func shieldNonce(seat : Nat, note : Nat, attempt : Nat) : Blob {
+    taggedSubaccount("mpv-campaign-nonce-" # Nat.toText(note), seat * 1_000_000 + attempt);
+  };
+
+  /// What one seat needs, per ledger fee `fee`:
+  /// - the joiner's pull brings the deposit and two fees into the seat's subaccount (the approve
+  ///   of the pool and the deposit note's transfer_from); the ledger charges the joiner the
+  ///   pull's own fee on top;
+  /// - once the seat qualifies, the budget sends the bonus and two fees (the approve of the
+  ///   pool and the bonus note's transfer_from), and pays the fee of that transfer: bonus +
+  ///   3 fees from the budget per paid seat.
+  /// Each shield then empties the seat's subaccount exactly.
+  public func seatPull(deposit : Nat, fee : Nat) : Nat { deposit + 2 * fee };
+  public func seatFunding(bonus : Nat, fee : Nat) : Nat { bonus + 2 * fee };
+  public func seatBudget(bonus : Nat, fee : Nat) : Nat { bonus + 3 * fee };
+  /// The allowance of the pool for one note's transfer_from: its value and the ledger fee.
+  public func noteApprove(value : Nat, fee : Nat) : Nat { value + fee };
+  /// The budget a campaign must hold before it opens: every seat's part, and the fee of the
+  /// final return to the treasury.
+  public func campaignBudgetNeed(p : T.CampaignParams, fee : Nat) : Nat { p.seats * seatBudget(p.bonus, fee) + fee };
+
+  /// The value the pool must keep while seats qualify: its value when the campaign opened, and
+  /// `floorBps` / 10,000 of the qualifying deposits (rounded down).
+  public func campaignFloor(openValue : Nat, qualifyingDeposits : Nat, floorBps : Nat) : Nat {
+    openValue + qualifyingDeposits * floorBps / 10_000;
+  };
+
+  /// The ICP account identifier of {owner, subaccount} as lowercase hex: the text the ICP
+  /// index names accounts by.
+  public func accountHex(owner : Principal, subaccount : ?Blob) : Text { hex(Principal.toLedgerAccount(owner, subaccount)) };
+
+  /// One transaction's effect on `account`: on its balance (`raw`), and on the value the
+  /// floor is held to (`counted`). A transfer from the account to `treasury` is a fee sweep,
+  /// the pool moving its own revenue, never a holder's money: it counts 0. Every other
+  /// movement counts as it is.
+  public func txEffect(op : T.IndexOperation, account : Text, treasury : Text) : { raw : Int; counted : Int } {
+    let n = func(x : T.E8s) : Int { Nat64.toNat(x.e8s) };
+    let raw : Int = switch (op) {
+      case (#Transfer(t)) (if (t.to == account) n(t.amount) else 0) - (if (t.from == account) n(t.amount) + n(t.fee) else 0);
+      case (#Mint(m)) if (m.to == account) n(m.amount) else 0;
+      case (#Burn(b)) if (b.from == account) 0 - n(b.amount) else 0;
+      case (#Approve(a)) if (a.from == account) 0 - n(a.fee) else 0;
+    };
+    let sweep = switch (op) { case (#Transfer(t)) t.from == account and t.to == treasury and account != treasury; case _ false };
+    { raw; counted = if sweep 0 else raw };
+  };
+
+  /// A shield into `account` that can take a seat: a transfer into it pulled by the pool
+  /// itself (`spender`, the pool's own account), from another account, of at least
+  /// `minDeposit`. A plain transfer in is not a shield: no note was made for it.
+  public func reservable(op : T.IndexOperation, account : Text, spender : Text, minDeposit : Nat) : ?{ from : Text; amount : Nat } {
+    switch (op) {
+      case (#Transfer(t)) {
+        if (t.to != account or t.from == account) return null;
+        if (t.spender != ?spender) return null;
+        let amount = Nat64.toNat(t.amount.e8s);
+        if (amount < minDeposit) null else ?{ from = t.from; amount };
+      };
+      case _ null;
+    };
+  };
+
+  /// The campaign's opening, folded over the pool account's whole history from the index, a
+  /// page at a time, newest first (`openingPage`), then closed (`openingResult`).
+  public type OpeningFold = {
+    cursor : ?Nat64; // the oldest block gone through
+    prevAt : ?Int;
+    balance : ?Nat; // the index's balance, from the first page
+    total : Int; // every transaction's effect on the account
+    before : Int; // the effects of those before countsFrom
+    anchor : ?Nat64; // the newest block before countsFrom
+    count : Nat;
+    shields : [(Nat64, Nat, Text)]; // from countsFrom on, of at least the minimum, newest first
+  };
+  public let openingStart : OpeningFold = { cursor = null; prevAt = null; balance = null; total = 0; before = 0; anchor = null; count = 0; shields = [] };
+  public type IndexPage = { balance : Nat64; transactions : [{ id : Nat64; transaction : { operation : T.IndexOperation; timestamp : ?{ timestamp_nanos : Nat64 } } }]; oldest_tx_id : ?Nat64 };
+
+  /// One page of the history into the fold. It must continue the pages before it: block ids
+  /// strictly falling, times never rising, every transaction timed. `#done` when the page
+  /// reaches the account's first transaction (or is empty).
+  public func openingPage(p : T.CampaignParams, account : Text, treasury : Text, spender : Text, f0 : OpeningFold, page : IndexPage) : { #more : OpeningFold; #done : OpeningFold; #err : Text } {
+    var f = f0;
+    if (f.balance == null) f := { f with balance = ?Nat64.toNat(page.balance) };
+    for (tx in page.transactions.values()) {
+      switch (f.cursor) { case (?b) if (tx.id >= b) return #err("the index returned block " # Nat64.toText(tx.id) # " after block " # Nat64.toText(b) # ", out of order"); case null {} };
+      let at : Int = switch (tx.transaction.timestamp) { case (?t) Nat64.toNat(t.timestamp_nanos); case null return #err("the index gives block " # Nat64.toText(tx.id) # " no time") };
+      switch (f.prevAt) { case (?q) if (at > q) return #err("block " # Nat64.toText(tx.id) # " is later than the block after it"); case null {} };
+      let e = txEffect(tx.transaction.operation, account, treasury);
+      f := { f with cursor = ?tx.id; prevAt = ?at; total = f.total + e.raw; count = f.count + 1 };
+      if (at < p.countsFrom) {
+        f := { f with before = f.before + e.raw; anchor = if (f.anchor == null) ?tx.id else f.anchor };
+      } else {
+        switch (reservable(tx.transaction.operation, account, spender, p.minDeposit)) {
+          case (?r) f := { f with shields = Array.concat(f.shields, [(tx.id, r.amount, r.from)]) };
+          case null {};
+        };
+      };
+    };
+    let oldest = switch (f.cursor, page.oldest_tx_id) { case (?b, ?o) b == o; case (null, null) true; case _ false };
+    if (page.transactions.size() == 0 or oldest) #done(f) else #more(f);
+  };
+
+  /// The opening from the whole history: it must add up, from 0, to the index's balance. The
+  /// base is the balance at countsFrom; the seats the shields would take now, in block order,
+  /// one per paying account, at most `seats`.
+  public func openingResult(p : T.CampaignParams, f : OpeningFold) : { #ok : { value : Nat; lastBlock : ?Nat64; balance : Nat; transactions : Nat; shields : [(Nat64, Nat)] }; #err : Text } {
+    let bal = switch (f.balance) { case (?b) b; case null 0 };
+    if (f.total != bal) return #err("the pool account's history adds up to " # Int.toText(f.total) # " e8s, but the index's balance is " # Nat.toText(bal) # " e8s");
+    if (f.before < 0) return #err("the pool account's balance at the moment the campaign counts from comes out below zero");
+    var taken : [(Nat64, Nat)] = [];
+    var payers : [Text] = [];
+    for ((b, amount, from) in Array.reverse(f.shields).values()) {
+      if (taken.size() < p.seats and Array.find<Text>(payers, func(x) { x == from }) == null) {
+        taken := Array.concat(taken, [(b, amount)]);
+        payers := Array.concat(payers, [from]);
+      };
+    };
+    #ok({ value = Int.abs(f.before); lastBlock = f.anchor; balance = bal; transactions = f.count; shields = taken });
+  };
+
+  /// The seats counting at moment `t`.
+  public func counting(windows : [T.SeatWindow], t : Int) : [T.SeatWindow] {
+    Array.filter<T.SeatWindow>(windows, func(w) { w.from <= t and t < w.until });
+  };
+
+  /// Goes through one stretch of the pool account's history: the transactions `txs` (in block
+  /// order, each later than `after` and no later than `through`) and every moment in
+  /// (after, through] at which a seat starts to count. After each, the value is held to the
+  /// floor of the seats counting at that moment. A moment below it is counted, and each seat
+  /// counting then without a breach yet gets that moment as its breach.
+  public func floorPass(a : {
+    openValue : Nat;
+    floorBps : Nat;
+    after : Int;
+    through : Int;
+    value : Nat;
+    windows : [T.SeatWindow];
+    breached : [Nat];
+    txs : [T.HistoryTx];
+    closest : ?T.FloorReading;
+  }) : { #ok : { value : Nat; below : Nat; breaches : [(Nat, T.FloorReading)]; closest : ?T.FloorReading }; #err : Text } {
+    let starts = Array.sort<T.SeatWindow>(
+      Array.filter<T.SeatWindow>(a.windows, func(w) { a.after < w.from and w.from <= a.through }),
+      func(x, y) { Int.compare(x.from, y.from) },
+    );
+    var v : Int = a.value;
+    var below = 0;
+    var breaches : [(Nat, T.FloorReading)] = [];
+    var closest = a.closest;
+    var lastBlock : ?Nat64 = null;
+    let gone = func(k : Nat) : Bool {
+      Array.find<Nat>(a.breached, func(b) { b == k }) != null or Array.find<(Nat, T.FloorReading)>(breaches, func((b, _)) { b == k }) != null;
+    };
+    let judge = func(t : Int, block : ?Nat64) {
+      let held = counting(a.windows, t);
+      if (held.size() == 0) return;
+      var dep = 0;
+      for (w in held.values()) dep += w.deposit;
+      let floor = campaignFloor(a.openValue, dep, a.floorBps);
+      let r : T.FloorReading = { at = t; value = Int.abs(v); floor; seats = held.size(); block };
+      switch (closest) {
+        case (?c) if ((r.value : Int) - r.floor < (c.value : Int) - c.floor) closest := ?r;
+        case null closest := ?r;
+      };
+      if (r.value < floor) {
+        below += 1;
+        for (w in held.values()) if (not gone(w.index)) breaches := Array.concat(breaches, [(w.index, r)]);
+      };
+    };
+    var i = 0;
+    var j = 0;
+    while (i < a.txs.size() or j < starts.size()) {
+      if (i < a.txs.size() and (j >= starts.size() or a.txs[i].at <= starts[j].from)) {
+        let x = a.txs[i];
+        if (x.at <= a.after or x.at > a.through) return #err("transaction " # Nat64.toText(x.block) # " at " # Int.toText(x.at) # " is outside the stretch (" # Int.toText(a.after) # ", " # Int.toText(a.through) # "]");
+        switch (lastBlock) { case (?b) if (x.block <= b) return #err("transactions out of block order at " # Nat64.toText(x.block)); case null {} };
+        lastBlock := ?x.block;
+        v += x.counted;
+        if (v < 0) return #err("the value would fall below zero at block " # Nat64.toText(x.block));
+        judge(x.at, ?x.block);
+        i += 1;
+      } else {
+        judge(starts[j].from, null);
+        j += 1;
+      };
+    };
+    #ok({ value = Int.abs(v); below; breaches; closest });
+  };
+
+  public func campaignParamsRefusal(p : T.CampaignParams, icpFee : Nat) : ?Text {
+    if (p.seats == 0 or p.seats > 100) return ?"a campaign has 1 to 100 seats";
+    if (p.minDeposit <= 10 * icpFee) return ?"the minimum deposit must be worth more than ten ledger fees";
+    if (p.minDeposit >= 2 ** 63) return ?"the minimum deposit must fit a note value";
+    if (p.bonus <= 3 * icpFee or p.bonus >= 2 ** 63) return ?"the bonus must be worth more than three ledger fees and fit a note value";
+    if (p.qualifySeconds < 3_600) return ?"the qualifying period must be at least an hour";
+    switch (p.poolSubaccount) { case (?b) if (b.size() != 32) return ?"the pool's subaccount must be 32 bytes"; case null {} };
+    if (Principal.equal(p.index, p.pool)) return ?"the index cannot be the pool";
+    if (p.windowSeconds < 3_600) return ?"the window must be at least an hour";
+    if (p.floorBps > 10_000) return ?"the floor is a share of the deposits: 0 to 10,000 basis points";
+    if (p.refusedNoteCharge > p.minDeposit / 100) return ?"the refused-note charge must be at most 1% of the minimum deposit";
+    if (p.countsFrom <= 0) return ?"the campaign must count from a moment (ns)";
+    null;
+  };
+
+  /// Whether `countsFrom` fits an opening at `now`: not after it, and no more than one
+  /// qualifying time before it.
+  public func countsFromRefusal(p : T.CampaignParams, now : Int) : ?Text {
+    if (p.countsFrom > now) return ?"the campaign cannot count from a moment after its opening";
+    if (now - p.countsFrom > p.qualifySeconds * 1_000_000_000) return ?"the campaign cannot count from more than one qualifying time before its opening";
+    null;
+  };
+
+  public type JoinFacts = {
+    caller : Principal;
+    self : Principal;
+    now : Int;
+    openedAt : Int;
+    closesAt : Int;
+    seatsTaken : Nat;
+    hasSeat : Bool;
+    deposit : Nat;
+    fromSubaccount : ?Blob;
+    notes : [T.Note];
+    /// The pool's note shape (ephemeral key and ciphertext lengths), when it has one.
+    shape : ?{ ephemeral_key_len : Nat; note_ciphertext_len : Nat };
+    /// The history has been gone through to the opening, so every shield made from
+    /// `countsFrom` until then has taken its seat first.
+    historyReady : Bool;
+  };
+
+  public func joinRefusal(p : T.CampaignParams, j : JoinFacts) : ?Text {
+    if (Principal.isAnonymous(j.caller)) return ?"the anonymous principal cannot take a seat";
+    if (Principal.equal(j.caller, j.self)) return ?"the splitter cannot take a seat";
+    if (Array.find<Principal>(p.excluded, func(x) { Principal.equal(x, j.caller) }) != null) return ?"this principal may not take a seat";
+    if (j.now < j.openedAt) return ?"the campaign is not open yet";
+    if (j.now >= j.closesAt) return ?"the campaign window has closed";
+    if (not j.historyReady) return ?"the campaign is still going through the pool's history from the moment it counts from; try again shortly";
+    if (j.hasSeat) return ?"this principal already holds a seat";
+    if (j.seatsTaken >= p.seats) return ?"every seat is taken";
+    if (j.deposit < p.minDeposit) return ?"the deposit is below the minimum";
+    if (j.deposit >= 2 ** 63) return ?"the deposit must fit a note value";
+    switch (j.fromSubaccount) { case (?s) if (s.size() != 32) return ?"a subaccount must be 32 bytes"; case null {} };
+    for (n in j.notes.values()) switch (noteRefusal(n, j.shape)) { case (?w) return ?w; case null {} };
+    if (j.notes.size() == 2 and Blob.equal(j.notes[0].commitment, j.notes[1].commitment)) return ?"the two notes must have different commitments";
+    null;
+  };
+
+  /// Whether a note built for the pool's `shield` has the pool's shape.
+  public func noteRefusal(n : T.Note, shape : ?{ ephemeral_key_len : Nat; note_ciphertext_len : Nat }) : ?Text {
+    if (n.commitment.size() != 32) return ?"a note commitment must be 32 bytes";
+    if (n.ephemeral_key.size() == 0 or n.note_ciphertext.size() == 0) return ?"a note must carry its ephemeral key and ciphertext";
+    if (n.proof_hex.size() == 0) return ?"a note must carry its deposit proof";
+    switch (shape) {
+      case (?sh) {
+        if (n.ephemeral_key.size() != sh.ephemeral_key_len) return ?"a note's ephemeral key does not have the pool's length";
+        if (n.note_ciphertext.size() != sh.note_ciphertext_len) return ?"a note's ciphertext does not have the pool's length";
+      };
+      case null {};
+    };
+    null;
+  };
+
+  public type ClaimFacts = {
+    caller : Principal;
+    self : Principal;
+    now : Int;
+    /// The seat taken by the shield named, if there is one.
+    seat : ?{ unclaimed : Bool; qualifiesAt : Int; paidFrom : Text };
+    /// The caller's account the claim names, as hex.
+    callerAccount : Text;
+    fromSubaccount : ?Blob;
+    hasSeat : Bool;
+    note : T.Note;
+    shape : ?{ ephemeral_key_len : Nat; note_ciphertext_len : Nat };
+  };
+
+  /// Whether the caller may claim the seat a shield made before the opening took: only the
+  /// account that paid the shield, before the seat's qualifying time ends, one seat per
+  /// principal, with a bonus note of the pool's shape.
+  public func claimRefusal(p : T.CampaignParams, c : ClaimFacts) : ?Text {
+    if (Principal.isAnonymous(c.caller)) return ?"the anonymous principal cannot claim a seat";
+    if (Principal.equal(c.caller, c.self)) return ?"the splitter cannot claim a seat";
+    if (Array.find<Principal>(p.excluded, func(x) { Principal.equal(x, c.caller) }) != null) return ?"this principal may not take a seat";
+    let seat = switch (c.seat) { case (?s) s; case null return ?"no seat was taken by a shield at that ledger block" };
+    if (not seat.unclaimed) return ?"that seat has been claimed already";
+    if (c.now >= seat.qualifiesAt) return ?"that seat's qualifying time is over";
+    switch (c.fromSubaccount) { case (?s) if (s.size() != 32) return ?"a subaccount must be 32 bytes"; case null {} };
+    if (c.callerAccount != seat.paidFrom) return ?"that shield was not paid from the caller's account";
+    if (c.hasSeat) return ?"this principal already holds a seat";
+    noteRefusal(c.note, c.shape);
+  };
+
+  /// What one answer of the pool's `shield` (or `resume_shield`) means for a seat.
+  public type ShieldOutcome = {
+    #Done; // the note is in the tree
+    #Pending; // an intent of this splitter's is in flight: drive it with resume_shield
+    #Busy; // the pool's single slot holds an intent (this splitter's or another caller's)
+    #NoEffect; // the pool says the token leg moved nothing: the same note may be tried again
+    #Refused; // the pool will never take this note (its proof or its shape)
+    #Retry; // a passing condition (the pool is busy, guarded, or a call failed): try again
+  };
+
+  /// Classify by the pool's own outcome text (zk_ledger `shield`, `drivePendingShield`,
+  /// `finalizeShield`). A refused proof is reported as `mutation(verdict, verdict)`, so its
+  /// outcome equals its verifier outcome and is neither ACCEPT nor one of the markers the pool
+  /// uses when the verifier did not decide.
+  public func classifyShield(outcome : Text, verifier : Text) : ShieldOutcome {
+    if (outcome == "ACCEPT" or outcome == "ACCEPT:already-finalized") return #Done;
+    if (Text.startsWith(outcome, #text "PENDING:")) return #Pending;
+    if (outcome == "REJECT:pending-token-mutation") return #Busy;
+    if (Text.startsWith(outcome, #text "REJECT:token:") and (Text.endsWith(outcome, #text ":no-effect") or Text.endsWith(outcome, #text ":absent"))) return #NoEffect;
+    let notDecided = verifier == "ACCEPT" or verifier == "NOT_CALLED" or verifier == "CALL_FAILED" or verifier == "REJECT:unconfigured";
+    if (outcome == verifier and not notDecided) return #Refused;
+    if (verifier == "NOT_CALLED") {
+      for (r in ["REJECT:commitment-length", "REJECT:client-nonce-length", "REJECT:from-subaccount-length",
+                 "REJECT:opaque-record-empty", "REJECT:ephemeral-key-shape", "REJECT:note-ciphertext-shape",
+                 "REJECT:commitment-noncanonical", "REJECT:public-input-encoding"].values()) {
+        if (outcome == r) return #Refused;
+      };
+    };
+    #Retry;
+  };
+
+  /// What the campaign budget must still hold: the part of every seat that may still be paid
+  /// (taken and not yet funded or settled, or not taken while seats can still be taken), and
+  /// the final return's fee.
+  public func budgetCommitted(p : T.CampaignParams, fee : Nat, toBeFunded : Nat, seatsTaken : Nat, windowOpen : Bool) : Nat {
+    let free = if (windowOpen and p.seats > seatsTaken) p.seats - seatsTaken else 0;
+    (toBeFunded + free) * seatBudget(p.bonus, fee) + fee;
+  };
+
+  /// A seat that may still be paid from the budget.
+  public func stageToBeFunded(s : T.SeatStage) : Bool {
+    switch (s) { case (#Pulling or #Approving or #ShieldDeposit or #Qualifying or #Unclaimed or #Funding) true; case _ false };
+  };
+
+  /// A seat that counts against the campaign's seats: every seat except one refunded before
+  /// its deposit reached the pool (that seat is free again).
+  public func seatCounts(s : T.SeatStage, depositShielded : Bool) : Bool {
+    switch (s) { case (#Refunded(_)) depositShielded; case _ true };
   };
 };

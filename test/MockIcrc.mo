@@ -2,7 +2,17 @@
 /// MENES ledgers in the replica tests. It deduplicates on (caller, arguments) inside a
 /// window measured on the IC clock, like the real ledgers, so a repeat is answered Duplicate
 /// and a repeat after the window is answered TooOld.
+///
+/// It also stands in for the NNS ICP index over its own blocks (`get_account_transactions`,
+/// `status`, `ledger_id`, as rs/ledger_suite/icp/index/index.did serves them: accounts as hex
+/// account identifiers, newest first, `start` exclusive, the balance and the oldest
+/// transaction from the same state) and for the ICP ledger's `query_blocks` (the time of a
+/// block). Test controls stop the index at a block count (it then lags the ledger), cap its
+/// page, skew its balance, or leave a block out of the histories.
 import Map "mo:core/Map";
+import List "mo:core/List";
+import Iter "mo:core/Iter";
+import Nat8 "mo:core/Nat8";
 import Nat "mo:core/Nat";
 import Nat64 "mo:core/Nat64";
 import Int "mo:core/Int";
@@ -70,6 +80,56 @@ persistent actor class MockIcrc(init : { fee : Nat; minting : Principal; minBurn
   var tooOldAnswers : Nat = 0;
   var supply : Nat = 0;
 
+  // ── The block log, as the index serves it ─────────────────────────────────────────
+  type E8s = { e8s : Nat64 };
+  type Op = {
+    #Transfer : { to : Text; fee : E8s; from : Text; amount : E8s; spender : ?Text };
+    #Mint : { to : Text; amount : E8s };
+    #Burn : { from : Text; amount : E8s; spender : ?Text };
+    #Approve : { fee : E8s; from : Text; allowance : E8s; expires_at : ?{ timestamp_nanos : Nat64 }; spender : Text; expected_allowance : ?E8s };
+  };
+  type Logged = { id : Nat; at : Nat64; op : Op };
+  let log = List.empty<Logged>();
+  let times = List.empty<Nat64>(); // the time of every block, by index
+  var indexFrozen : ?Nat = null; // the index has synced this many blocks and no more
+  var indexPageCap : Nat = 2_000;
+  var indexSkew : Int = 0; // added to the balance the index reports
+  var indexHidden : ?Nat = null; // a block the index leaves out of account histories
+
+  func hexOf(b : Blob) : Text {
+    let d = Iter.toArray("0123456789abcdef".chars());
+    var t = "";
+    for (x in b.values()) { let n = Nat8.toNat(x); t #= Text.fromChar(d[n / 16]) # Text.fromChar(d[n % 16]) };
+    t;
+  };
+  func aid(a : Account) : Text { hexOf(Principal.toLedgerAccount(a.owner, a.subaccount)) };
+  func e8(n : Nat) : E8s { { e8s = Nat64.fromNat(n) } };
+  /// Append block `id` (already counted in `blocks`) to the log.
+  func logBlock(id : Nat, op : ?Op) {
+    let at = nowNs();
+    List.add(times, at);
+    switch (op) { case (?o) List.add(log, { id; at; op = o }); case null {} };
+    assert List.size(times) == blocks;
+    assert id + 1 == blocks;
+  };
+  func touches(op : Op, a : Text) : Bool {
+    switch (op) {
+      case (#Transfer(t)) t.to == a or t.from == a or t.spender == ?a;
+      case (#Mint(m)) m.to == a;
+      case (#Burn(b)) b.from == a or b.spender == ?a;
+      case (#Approve(x)) x.from == a or x.spender == a;
+    };
+  };
+  func effect(op : Op, a : Text) : Int {
+    let n = func(x : E8s) : Int { Nat64.toNat(x.e8s) };
+    switch (op) {
+      case (#Transfer(t)) (if (t.to == a) n(t.amount) else 0) - (if (t.from == a) n(t.amount) + n(t.fee) else 0);
+      case (#Mint(m)) if (m.to == a) n(m.amount) else 0;
+      case (#Burn(b)) if (b.from == a) 0 - n(b.amount) else 0;
+      case (#Approve(x)) if (x.from == a) 0 - n(x.fee) else 0;
+    };
+  };
+
   func key(a : Account) : Text {
     Principal.toText(a.owner) # "/" # (switch (a.subaccount) { case (?s) debug_show (s); case null "-" });
   };
@@ -107,7 +167,14 @@ persistent actor class MockIcrc(init : { fee : Nat; minting : Principal; minBurn
     setBal(to, bal(to) + amount);
     supply += amount;
     blocks += 1;
+    logBlock(blocks - 1, ?#Mint({ to = aid(to); amount = e8(amount) }));
     blocks - 1;
+  };
+  public shared func setIndex(c : { frozen : ?Nat; pageCap : Nat; skew : Int; hidden : ?Nat }) : async () {
+    indexFrozen := c.frozen;
+    indexPageCap := c.pageCap;
+    indexSkew := c.skew;
+    indexHidden := c.hidden;
   };
   public shared func setFee(f : Nat) : async () { fee := f };
   public shared func setWindowNs(w : Nat) : async () { windowNs := w };
@@ -179,6 +246,7 @@ persistent actor class MockIcrc(init : { fee : Nat; minting : Principal; minBurn
     supply -= f;
     let block = blocks;
     blocks += 1;
+    logBlock(block, ?(if (burn) #Burn({ from = aid(from); amount = e8(a.amount); spender = null }) else if (mintOut) #Mint({ to = aid(a.to); amount = e8(a.amount) }) else #Transfer({ from = aid(from); to = aid(a.to); amount = e8(a.amount); fee = e8(f); spender = null })));
     transfers += 1;
     remember("t", caller, argsKey, a.created_at_time, block);
     if (lose) await* loseReply();
@@ -236,6 +304,7 @@ persistent actor class MockIcrc(init : { fee : Nat; minting : Principal; minBurn
     Map.add(allowances, Text.compare, allowanceKey(owner, a.spender), { allowance = a.amount; expires_at = a.expires_at });
     let block = blocks;
     blocks += 1;
+    logBlock(block, ?#Approve({ from = aid(owner); spender = aid(a.spender); fee = e8(fee); allowance = e8(a.amount); expires_at = switch (a.expires_at) { case (?t) ?{ timestamp_nanos = t }; case null null }; expected_allowance = switch (a.expected_allowance) { case (?x) ?e8(x); case null null } }));
     remember("a", caller, argsKey, a.created_at_time, block);
     if (lose) await* loseReply();
     #Ok(block);
@@ -244,12 +313,23 @@ persistent actor class MockIcrc(init : { fee : Nat; minting : Principal; minBurn
   public shared ({ caller }) func icrc2_transfer_from(a : {
     spender_subaccount : ?Blob; from : Account; to : Account; amount : Nat; fee : ?Nat; memo : ?Blob; created_at_time : ?Nat64;
   }) : async { #Ok : Nat; #Err : TransferFromError } {
+    var lose = false;
     switch (takeFault("icrc2_transfer_from")) {
       case (?#reject) throw Error.reject("TEST: injected reject");
       case (?#tempUnavailable) return #Err(#TemporarilyUnavailable);
-      case _ {};
+      case (?#genericError) return #Err(#GenericError({ error_code = 1; message = "TEST: injected" }));
+      case (?#tooOld) { tooOldAnswers += 1; return #Err(#TooOld) };
+      case (?#lostReply) lose := true;
+      case null {};
     };
     let spender = { owner = caller; subaccount = a.spender_subaccount };
+    let argsKey = debug_show (a);
+    switch (dedup("f", caller, argsKey, a.created_at_time)) {
+      case (?#dup(b)) return #Err(#Duplicate({ duplicate_of = b }));
+      case (?#old) { tooOldAnswers += 1; return #Err(#TooOld) };
+      case (?#future) return #Err(#CreatedInFuture({ ledger_time = nowNs() }));
+      case null {};
+    };
     switch (a.fee) { case (?g) if (g != fee) return #Err(#BadFee({ expected_fee = fee })); case null {} };
     let allow = currentAllowance(a.from, spender);
     if (allow < a.amount + fee) return #Err(#InsufficientAllowance({ allowance = allow }));
@@ -265,7 +345,64 @@ persistent actor class MockIcrc(init : { fee : Nat; minting : Principal; minBurn
     };
     let block = blocks;
     blocks += 1;
+    logBlock(block, ?#Transfer({ from = aid(a.from); to = aid(a.to); amount = e8(a.amount); fee = e8(fee); spender = ?aid(spender) }));
     transfers += 1;
+    remember("f", caller, argsKey, a.created_at_time, block);
+    if (lose) await* loseReply();
     #Ok(block);
+  };
+
+  // ── The ICP index over this ledger's blocks, and query_blocks ──────────────────────
+  func synced() : Nat { switch (indexFrozen) { case (?f) Nat.min(f, blocks); case null blocks } };
+  public query func status() : async { num_blocks_synced : Nat64 } { { num_blocks_synced = Nat64.fromNat(synced()) } };
+  public query func ledger_id() : async Principal { Principal.fromActor(this) };
+  public query func get_account_transactions(a : { account : Account; start : ?Nat; max_results : Nat }) : async {
+    #Ok : { balance : Nat64; transactions : [{ id : Nat64; transaction : { memo : Nat64; icrc1_memo : ?Blob; operation : Op; created_at_time : ?{ timestamp_nanos : Nat64 }; timestamp : ?{ timestamp_nanos : Nat64 } } }]; oldest_tx_id : ?Nat64 };
+    #Err : { message : Text };
+  } {
+    switch (Map.get(faults, Text.compare, "get_account_transactions")) {
+      case (?fs) if (fs.size() > 0) { switch (fs[0]) { case (#genericError) return #Err({ message = "TEST: injected" }); case _ {} } };
+      case null {};
+    };
+    let me = aid(a.account);
+    let n = synced();
+    let start = switch (a.start) { case (?x) x; case null n };
+    let cap = Nat.min(a.max_results, indexPageCap);
+    var bal : Int = 0;
+    var oldest : ?Nat64 = null;
+    let out = List.empty<{ id : Nat64; transaction : { memo : Nat64; icrc1_memo : ?Blob; operation : Op; created_at_time : ?{ timestamp_nanos : Nat64 }; timestamp : ?{ timestamp_nanos : Nat64 } } }>();
+    let all = List.toArray(log);
+    var k = all.size();
+    while (k > 0) {
+      k -= 1;
+      let x = all[k];
+      if (x.id < n and touches(x.op, me) and indexHidden != ?x.id) {
+        bal += effect(x.op, me);
+        oldest := ?Nat64.fromNat(x.id);
+        if (x.id < start and List.size(out) < cap) {
+          List.add(out, { id = Nat64.fromNat(x.id); transaction = { memo = 0 : Nat64; icrc1_memo = null; operation = x.op; created_at_time = null; timestamp = ?{ timestamp_nanos = x.at } } });
+        };
+      };
+    };
+    // A hidden block still moves the balance the index reports, as a gap in a real index would
+    // leave the balance right and the history short.
+    switch (indexHidden) {
+      case (?h) for (x in all.values()) { if (x.id == h and x.id < n and touches(x.op, me)) bal += effect(x.op, me) };
+      case null {};
+    };
+    #Ok({ balance = Nat64.fromNat(Int.abs(bal + indexSkew)); transactions = List.toArray(out); oldest_tx_id = oldest });
+  };
+  public query func query_blocks(a : { start : Nat64; length : Nat64 }) : async {
+    chain_length : Nat64;
+    certificate : ?Blob;
+    first_block_index : Nat64;
+    blocks : [{ parent_hash : ?Blob; timestamp : { timestamp_nanos : Nat64 } }];
+  } {
+    let s0 = Nat64.toNat(a.start);
+    let e = Nat.min(blocks, s0 + Nat64.toNat(a.length));
+    var out : [{ parent_hash : ?Blob; timestamp : { timestamp_nanos : Nat64 } }] = [];
+    var i = s0;
+    while (i < e) { out := Array.concat(out, [{ parent_hash = null; timestamp = { timestamp_nanos = List.at(times, i) } }]); i += 1 };
+    { chain_length = Nat64.fromNat(blocks); certificate = null; first_block_index = a.start; blocks = out };
   };
 };

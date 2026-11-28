@@ -20,8 +20,10 @@ import Time "mo:core/Time";
 import Timer "mo:core/Timer";
 import I "Ifaces";
 import L "Logic";
+import M "Migration";
 import T "Types";
 
+(with migration = M.run)
 persistent actor class Splitter(init : T.InitArgs) = this {
 
   // ── Limits (fixed in code, so the module hash fixes them) ─────────────────────────
@@ -85,6 +87,11 @@ persistent actor class Splitter(init : T.InitArgs) = this {
   let queuedCredits = Map.empty<Principal, Nat>();
   let daoReserve = Map.empty<Principal, Nat>();
   let buybackReserve = Map.empty<Principal, Nat>();
+  /// The private holders' share, per token, until it is paid to that token's yield account.
+  let shieldedReserve = Map.empty<Principal, Nat>();
+  /// Where each token's private holders' share is paid: the account its shielded ledger folds
+  /// into its holders' backing, or (ICP only) the SNS treasury. Set by DAO proposal.
+  let yieldAccounts = Map.empty<Principal, T.Account>();
   let inFlight = Map.empty<Principal, Nat>();
   /// Outgoing transfers written before their call, by key.
   let outs = Map.empty<Text, T.Out>();
@@ -93,6 +100,7 @@ persistent actor class Splitter(init : T.InitArgs) = this {
   let paidTreasury = Map.empty<Principal, Nat>();
   let paidReserves = Map.empty<Principal, Nat>();
   let paidClaims = Map.empty<Principal, Nat>();
+  let paidYield = Map.empty<Principal, Nat>();
 
   // ── Periods ───────────────────────────────────────────────────────────────────────
   var periodIndex : Nat = 0; // the period running, or the next one
@@ -133,6 +141,18 @@ persistent actor class Splitter(init : T.InitArgs) = this {
   var menesBurnt : Nat = 0;
   var lastBuyReply : ?Text = null;
 
+  // ── The deposit campaign (see T.CampaignParams) ───────────────────────────────────
+  var campaign : ?T.Campaign = null;
+  let seats = Map.empty<Nat, T.Seat>();
+  /// The seat each principal holds (one per principal). A seat refunded before its deposit
+  /// reached the pool is taken out, so its principal may join again.
+  let seatOf = Map.empty<Principal, Nat>();
+  var nextSeat : Nat = 0;
+  /// When the pool account's history is next caught up on (at the latest), and when a
+  /// catch-up was last tried.
+  var nextSyncAt : Int = 0;
+  var lastSyncTry : Int = 0;
+
   // ── Transient: calls in progress ──────────────────────────────────────────────────
   /// Calls that move the splitter's value, in progress now; and a counter bumped whenever
   /// one starts or ends. A balance read is trusted only if neither changed around it.
@@ -141,6 +161,8 @@ persistent actor class Splitter(init : T.InitArgs) = this {
   transient let busy = Map.empty<Text, ()>();
   transient var ticking : Bool = false;
   transient var lastManualTick : Int = 0;
+  transient let seatBusy = Map.empty<Nat, ()>();
+  transient var returnBusy : Bool = false;
 
   // The actor body runs again on every upgrade; the installation argument counts only once.
   var installed : Bool = false;
@@ -185,7 +207,7 @@ persistent actor class Splitter(init : T.InitArgs) = this {
     u;
   };
   func committed(t : Principal) : Nat {
-    get0(owed, t) + get0(queuedCredits, t) + get0(daoReserve, t) + get0(buybackReserve, t) + get0(inFlight, t);
+    get0(owed, t) + get0(queuedCredits, t) + get0(daoReserve, t) + get0(buybackReserve, t) + get0(shieldedReserve, t) + get0(inFlight, t);
   };
   func accountKey(token : Principal, neuron : Text) : Text { Principal.toText(token) # "|" # neuron };
   func accountOf(token : Principal, neuron : Text) : T.NeuronAccount {
@@ -248,6 +270,7 @@ persistent actor class Splitter(init : T.InitArgs) = this {
       };
       case (#Treasury) add(paidTreasury, o.token, o.booked);
       case (#Reserve(_)) add(paidReserves, o.token, o.booked);
+      case (#Yield) add(paidYield, o.token, o.booked);
       case (#TopUp({ canister })) {
         switch (block) {
           case (?b) setTopUp(canister, func(t) { { t with block = ?b } });
@@ -273,6 +296,7 @@ persistent actor class Splitter(init : T.InitArgs) = this {
         switch (kind) { case (#Dao) add(daoReserve, o.token, o.booked); case (#Buyback) add(buybackReserve, o.token, o.booked) };
       };
       case (#TopUp({ canister })) setTopUp(canister, func(t) { { t with result = ?("ICP transfer failed: " # why); final = true } });
+      case (#Yield) add(shieldedReserve, o.token, o.booked);
     };
   };
 
@@ -494,7 +518,7 @@ persistent actor class Splitter(init : T.InitArgs) = this {
           ignore (try { await (with timeout = ZK_CALL_TIMEOUT_SECONDS) zk.resume_prepaid() } catch (_) { #err("") });
           collect := { collect with attempts = collect.attempts + 1 };
         } else if (Text.startsWith(e, #text "PENDING:") or e == "REJECT:pending-prepaid-changed") {
-          // Our intent is pending: the same call is repeated, the ledger's record answers it.
+          // This splitter's intent is pending: the same call is repeated, the ledger's record answers it.
           collect := { collect with attempts = collect.attempts + 1 };
         } else {
           // The plan no longer fits (someone else moved the fees): read again.
@@ -687,9 +711,10 @@ persistent actor class Splitter(init : T.InitArgs) = this {
         add(queuedCredits, t, stakersRecorded + votersRecorded);
         add(buybackReserve, t, s.buyback);
         add(daoReserve, t, s.dao);
+        add(shieldedReserve, t, s.shielded);
         totals := Array.concat(totals, [{
           token = t; shareable = amount; stakers = s.stakers; buyback = s.buyback; dao = s.dao;
-          voters = s.voters; stakersRecorded; votersRecorded;
+          voters = s.voters; shielded = s.shielded; stakersRecorded; votersRecorded;
         }]);
       };
       var beforeOnly = 0;
@@ -734,6 +759,8 @@ persistent actor class Splitter(init : T.InitArgs) = this {
 
   /// The DAO share in ICP goes to the SNS treasury (governance's main ICP account). Other
   /// tokens stay in the DAO reserve: the SNS treasury holds only ICP and its own token.
+  /// The private holders' share of each token goes to that token's yield account, when the DAO
+  /// has set one; until then it stays in the private holders' reserve.
   func stepTreasury(b : T.Binding) : async* Bool {
     let fee = switch (feeOf(icpLedger)) { case (?f) f; case null return false };
     let key = "treasury/" # Nat.toText(periodIndex);
@@ -742,6 +769,20 @@ persistent actor class Splitter(init : T.InitArgs) = this {
       sub(daoReserve, icpLedger, r);
       book(key, #Treasury, icpLedger, { owner = b.governance; subaccount = null }, r - fee, fee);
       ignore await* driveOut(key);
+    };
+    for ((t, to) in Iter.toArray(Map.entries(yieldAccounts)).values()) {
+      switch (feeOf(t)) {
+        case (?tf) {
+          let ykey = "yield/" # Nat.toText(periodIndex) # "/" # Principal.toText(t);
+          let y = get0(shieldedReserve, t);
+          if (y > tf and not Map.containsKey(outs, Text.compare, ykey)) {
+            sub(shieldedReserve, t, y);
+            book(ykey, #Yield, t, to, y - tf, tf);
+            ignore await* driveOut(ykey);
+          };
+        };
+        case null {};
+      };
     };
     true;
   };
@@ -1086,6 +1127,815 @@ persistent actor class Splitter(init : T.InitArgs) = this {
     buy := null;
   };
 
+  // ── The deposit campaign ──────────────────────────────────────────────────────────
+  //
+  // Every value of the campaign lives in subaccounts of its own (the budget, and one per
+  // seat), never in the main account, so the fee books and `measure` never see it. Each
+  // subaccount moves only by this code's transactions and the pool's transfer_from for this
+  // code's shields, so its ledger balance says whether a transaction whose reply was lost, or
+  // that has aged out of the ledger's deduplication window, landed.
+  //
+  // A seat's life: the deposit is pulled into the seat's subaccount, the pool is approved for
+  // it, and it is shielded into the pool as the joiner's own note at once. The seat then
+  // qualifies for `qualifySeconds`, while every transaction of the pool account is held to the
+  // floor. If none took it below the floor, the bonus is moved from the budget into the seat's
+  // subaccount, the pool is approved for it, and it is shielded as the joiner's second note.
+  //
+  // A seat a shield took before the opening (#Unclaimed) starts with its deposit already in
+  // the pool, counting from its ledger block. Its payer claims it with a bonus note; from
+  // then on it is like any other seat. A seat nobody claims by its end is forfeited.
+
+  let APPROVE_SECONDS : Nat = 7 * 86_400;
+  let MAX_SHIELD_NO_EFFECT : Nat = 8;
+  let MAX_ATTEMPTS : Nat = 20;
+  let SEATS_PER_TICK : Nat = 10;
+  /// The pool account's history is caught up on at least once a day while the campaign runs,
+  /// so no catch-up has far to go; and, while a seat's qualifying time is up but not yet judged,
+  /// again every RETRY_SECONDS until the index has them all.
+  let SYNC_SECONDS : Nat = 86_400;
+  let RETRY_SECONDS : Nat = 60;
+  /// Transactions asked of the index per call (it answers a canister up to 2,000), and calls
+  /// per tick; a longer history is gone through over several ticks.
+  let HISTORY_PAGE : Nat = 1_000;
+  let HISTORY_PAGES_PER_TICK : Nat = 5;
+  /// A seat's deposit starts to count in the floor, and its bonus to be at stake, this long
+  /// after the splitter saw the deposit land: the ledger block of the deposit is then certainly
+  /// earlier, whatever the clocks of the two subnets.
+  let COUNT_DELAY_SECONDS : Nat = 300;
+  /// Index pages the opening goes through at most (the pool account's whole history).
+  let MAX_OPEN_PAGES : Nat = 100;
+  /// The most the splitter pays the pool for one proof check, in cycles (the pools' release
+  /// charges 30 B). A pool asking more is not called until its price is back under the cap.
+  let MAX_PROOF_PRICE : Nat = 100_000_000_000;
+
+  func budgetAccount() : T.Account { { owner = self(); subaccount = ?L.campaignBudgetSubaccount() } };
+  func seatAccount(i : Nat) : T.Account { { owner = self(); subaccount = ?L.campaignSeatSubaccount(i) } };
+  func poolAt(p : Principal) : I.ShieldedPool { actor (Principal.toText(p)) };
+  func poolOf(c : T.Campaign) : I.ShieldedPool { poolAt(c.params.pool) };
+  func setSeat(x : T.Seat) { Map.add(seats, Nat.compare, x.index, x) };
+  func freeSeat(x : T.Seat) {
+    Map.remove(seats, Nat.compare, x.index);
+    Map.remove(seatOf, Principal.compare, x.owner.owner);
+  };
+  func freshCall(i : Nat, note : Nat, attempt : Nat) : T.ShieldCall {
+    { createdAt = nowNs(); nonce = L.shieldNonce(i, note, attempt); attempts = 0; last = null };
+  };
+  func freshTx() : T.Tx { { createdAt = nowNs(); attempts = 0 } };
+  func seatBalance(i : Nat) : async* Nat { await icpActor().icrc1_balance_of(seatAccount(i)) };
+  func countSeats(pred : T.Seat -> Bool) : Nat {
+    var n = 0;
+    for (x in Map.values(seats)) { if (pred(x)) n += 1 };
+    n;
+  };
+  func toBeFunded() : Nat { countSeats(func(x) { L.stageToBeFunded(x.stage) }) };
+  func seatsCounted() : Nat { countSeats(func(x) { L.seatCounts(x.stage, x.depositShielded) }) };
+  func charging() : Bool { countSeats(func(x) { switch (x.stage) { case (#Charging(_)) true; case _ false } }) > 0 };
+  /// A seat whose deposit is in the pool and whose bonus is still at stake.
+  func atStake(s : T.SeatStage) : Bool { switch (s) { case (#Qualifying or #Unclaimed) true; case _ false } };
+  func windowOpen(c : T.Campaign) : Bool { Time.now() < c.closesAt };
+
+  type TxResult = { #landed; #retry : Text; #failed : Text; #tooOld; #badFee : Nat; #insufficient };
+  func txResult(r : { #Ok : Nat; #Err : I.TransferError }) : TxResult {
+    switch (r) {
+      case (#Ok(_) or #Err(#Duplicate(_))) #landed;
+      case (#Err(#TooOld)) #tooOld;
+      case (#Err(#BadFee({ expected_fee }))) #badFee(expected_fee);
+      case (#Err(#InsufficientFunds(_))) #insufficient;
+      case (#Err(#TemporarilyUnavailable or #CreatedInFuture(_))) #retry(debug_show (r));
+      case (#Err(e)) #failed(debug_show (e));
+    };
+  };
+
+  /// One step of one seat. Every step either finishes, or leaves the seat as it was for the next
+  /// tick; none is ever skipped.
+  func driveSeat(i : Nat) : async* () {
+    if (Map.containsKey(seatBusy, Nat.compare, i)) return;
+    let c = switch (campaign) { case (?c) c; case null return };
+    let fee = switch (feeOf(icpLedger)) { case (?f) f; case null return };
+    Map.add(seatBusy, Nat.compare, i, ());
+    try { await* seatStep(c, i, fee) } finally { Map.remove(seatBusy, Nat.compare, i) };
+  };
+
+  func seatStep(c : T.Campaign, i : Nat, fee : Nat) : async* () {
+    let x = switch (Map.get(seats, Nat.compare, i)) { case (?x) x; case null return };
+    let p = c.params;
+    switch (x.stage) {
+      case (#Pulling) {
+        let amount = L.seatPull(Nat64.toNat(x.deposit), fee);
+        let r = try {
+          ?(await icpActor().icrc2_transfer_from({
+            spender_subaccount = null; from = x.owner; to = seatAccount(i); amount; fee = ?fee;
+            memo = ?L.memo8(Nat64.fromNat(i)); created_at_time = ?x.pull.createdAt;
+          }))
+        } catch (_) { null };
+        let landed = func() { setSeat({ x with stage = #Approving; approve = freshTx() }) };
+        switch (r) {
+          case (?#Ok(_) or ?#Err(#Duplicate(_))) landed();
+          // Too old to ask: the seat's subaccount says whether it landed (nothing else fills it).
+          case (?#Err(#TooOld)) {
+            if ((await* seatBalance(i)) >= amount) landed() else setSeat({ x with pull = { createdAt = nowNs(); attempts = x.pull.attempts + 1 } });
+          };
+          case (?#Err(#TemporarilyUnavailable or #CreatedInFuture(_))) setSeat({ x with pull = { x.pull with attempts = x.pull.attempts + 1 } });
+          case (?#Err(#BadFee({ expected_fee }))) { setFee(icpLedger, expected_fee); freeSeat(x) };
+          // Nothing moved (allowance, funds, ...): the seat is free again.
+          case (?#Err(_)) freeSeat(x);
+          case null setSeat({ x with pull = { x.pull with attempts = x.pull.attempts + 1 } });
+        };
+      };
+      case (#Approving) await* seatApprove(c, x, fee, true);
+      case (#ShieldDeposit) await* seatShield(c, x, fee, true);
+      case (#Qualifying) {
+        if (Time.now() < x.qualifiesAt) return;
+        // Judged only once the pool account's history has been gone through to the seat's end.
+        if (c.history.through < x.qualifiesAt) return;
+        switch (x.breach) {
+          case (?b) {
+            let at = switch (b.block) { case (?n) "after ICP ledger block " # Nat64.toText(n); case null "when a seat started to count" };
+            setSeat({ x with stage = #Forfeited("the pool's value was " # Nat.toText(b.value) # " e8s, below the campaign floor of " # Nat.toText(b.floor) # " e8s, at " # Int.toText(b.at) # " (ns), " # at) });
+          };
+          case null setSeat({ x with stage = #Funding; funding = freshTx() });
+        };
+      };
+      case (#Unclaimed) {
+        if (Time.now() < x.qualifiesAt) return;
+        if (c.history.through < x.qualifiesAt) return;
+        let blk = switch (x.earlier) { case (?e) Nat64.toText(e.block); case null "?" };
+        setSeat({ x with stage = #Forfeited("no one claimed the seat taken by the shield at ICP ledger block " # blk # " before its qualifying time ended") });
+      };
+      case (#Funding) {
+        let amount = L.seatFunding(p.bonus, fee);
+        let r = try {
+          ?(await icpActor().icrc1_transfer({
+            from_subaccount = ?L.campaignBudgetSubaccount(); to = seatAccount(i); amount; fee = ?fee;
+            memo = ?L.memo8(Nat64.fromNat(i)); created_at_time = ?x.funding.createdAt;
+          }))
+        } catch (_) { null };
+        let tries = x.funding.attempts + 1;
+        let funded = func() { setSeat({ x with stage = #ApprovingBonus; approveBonus = freshTx() }) };
+        let again = func(fresh : Bool) {
+          if (tries >= MAX_ATTEMPTS) {
+            setSeat({ x with stage = #Forfeited("the bonus could not be moved from the budget after " # Nat.toText(tries) # " attempts") });
+          } else {
+            setSeat({ x with funding = { createdAt = if fresh nowNs() else x.funding.createdAt; attempts = tries } });
+          };
+        };
+        switch (r) {
+          case (?res) switch (txResult(res)) {
+            case (#landed) funded();
+            // Too old to ask: the seat's subaccount, empty since the deposit went into the pool,
+            // says whether it landed.
+            case (#tooOld) { if ((await* seatBalance(i)) >= amount) funded() else again(true) };
+            case (#badFee(f)) { setFee(icpLedger, f); again(true) };
+            case (#insufficient) setSeat({ x with stage = #Forfeited("the campaign budget could not pay the bonus") });
+            case (#retry(_) or #failed(_)) again(false);
+          };
+          case null again(false);
+        };
+      };
+      case (#ApprovingBonus) await* seatApprove(c, x, fee, false);
+      case (#ShieldBonus) await* seatShield(c, x, fee, false);
+      case (#Charging(why)) {
+        // The deposit note was refused after the pool checked its proof. The charge goes to the
+        // budget, then the rest is refunded.
+        let ch = switch (x.charge) { case (?ch) ch; case null ({ tx = freshTx(); amount = p.refusedNoteCharge }) };
+        setSeat({ x with charge = ?ch });
+        let r = try {
+          ?(await icpActor().icrc1_transfer({
+            from_subaccount = ?L.campaignSeatSubaccount(i); to = budgetAccount(); amount = ch.amount; fee = ?fee;
+            memo = ?L.memo8(Nat64.fromNat(i)); created_at_time = ?ch.tx.createdAt;
+          }))
+        } catch (_) { null };
+        let y = switch (Map.get(seats, Nat.compare, i)) { case (?y) y; case null return };
+        let refund = func() { setSeat({ y with stage = #Refunding(why) }) };
+        let again = func(fresh : Bool) {
+          let t = ch.tx.attempts + 1;
+          // The charge is never worth stranding the refund over: after the attempts, the refund
+          // goes ahead without it.
+          if (t >= MAX_ATTEMPTS) refund() else setSeat({ y with charge = ?{ ch with tx = { createdAt = if fresh nowNs() else ch.tx.createdAt; attempts = t } } });
+        };
+        switch (r) {
+          case (?res) switch (txResult(res)) {
+            // Landed; or too old to ask, when the refund goes ahead without charging again (a
+            // second charge is never sent for one refused note).
+            case (#landed or #tooOld or #insufficient) refund();
+            case (#badFee(f)) { setFee(icpLedger, f); again(true) };
+            case (#retry(_) or #failed(_)) again(false);
+          };
+          case null again(false);
+        };
+      };
+      case (#Refunding(why)) {
+        let bal = await* seatBalance(i);
+        let cur = switch (Map.get(seats, Nat.compare, i)) { case (?y) y; case null return };
+        if (bal <= fee) { refunded({ cur with refund = null }, why); return };
+        // The amount follows the balance; a new transaction whenever the balance changed.
+        let rf = switch (cur.refund) {
+          case (?rf) if (rf.amount + fee == bal) rf else ({ tx = freshTx(); amount = bal - fee });
+          case null ({ tx = freshTx(); amount = bal - fee });
+        };
+        setSeat({ cur with refund = ?rf });
+        let r = try {
+          ?(await icpActor().icrc1_transfer({
+            from_subaccount = ?L.campaignSeatSubaccount(i); to = cur.owner; amount = rf.amount; fee = ?fee;
+            memo = ?L.memo8(Nat64.fromNat(i)); created_at_time = ?rf.tx.createdAt;
+          }))
+        } catch (_) { null };
+        let y = switch (Map.get(seats, Nat.compare, i)) { case (?y) y; case null return };
+        switch (r) {
+          case (?res) switch (txResult(res)) {
+            case (#landed) refunded(y, why);
+            case (#badFee(f)) { setFee(icpLedger, f); setSeat({ y with refund = null }) };
+            // Too old, or the balance moved: read it again and send what is there.
+            case (#tooOld or #insufficient) setSeat({ y with refund = null });
+            case (#retry(_) or #failed(_)) setSeat({ y with refund = ?{ rf with tx = { rf.tx with attempts = rf.tx.attempts + 1 } } });
+          };
+          case null setSeat({ y with refund = ?{ rf with tx = { rf.tx with attempts = rf.tx.attempts + 1 } } });
+        };
+      };
+      case (#Done or #Forfeited(_) or #Refunded(_)) {};
+    };
+  };
+
+  /// The refund has landed. A seat whose deposit never reached the pool frees its place and
+  /// its principal.
+  func refunded(y : T.Seat, why : Text) {
+    setSeat({ y with stage = #Refunded(why) });
+    if (not y.depositShielded) {
+      switch (Map.get(seatOf, Principal.compare, y.owner.owner)) {
+        case (?k) if (k == y.index) Map.remove(seatOf, Principal.compare, y.owner.owner);
+        case null {};
+      };
+    };
+  };
+
+  /// Approve the pool for one of the seat's notes: its value and the transfer_from's fee.
+  func seatApprove(c : T.Campaign, x : T.Seat, fee : Nat, deposit : Bool) : async* () {
+    let i = x.index;
+    let tx = if deposit x.approve else x.approveBonus;
+    let value = if deposit Nat64.toNat(x.deposit) else c.params.bonus;
+    let r = try {
+      ?(await icpActor().icrc2_approve({
+        from_subaccount = ?L.campaignSeatSubaccount(i); spender = { owner = c.params.pool; subaccount = null };
+        amount = L.noteApprove(value, fee); expected_allowance = null;
+        expires_at = ?(nowNs() + Nat64.fromNat(APPROVE_SECONDS * NS)); fee = ?fee;
+        memo = null; created_at_time = ?tx.createdAt;
+      }))
+    } catch (_) { null };
+    let cur = switch (Map.get(seats, Nat.compare, i)) { case (?y) y; case null return };
+    let tries = tx.attempts + 1;
+    let which = if deposit "deposit" else "bonus";
+    let put = func(t : T.Tx) { if deposit setSeat({ cur with approve = t }) else setSeat({ cur with approveBonus = t }) };
+    let again = func(fresh : Bool) {
+      if (tries >= MAX_ATTEMPTS) {
+        setSeat({ cur with stage = #Refunding("the pool could not be approved for the " # which # " note after " # Nat.toText(tries) # " attempts") });
+      } else {
+        put({ createdAt = if fresh nowNs() else tx.createdAt; attempts = tries });
+      };
+    };
+    switch (r) {
+      case (?#Ok(_) or ?#Err(#Duplicate(_))) {
+        if deposit setSeat({ cur with stage = #ShieldDeposit; shieldDeposit = freshCall(i, 0, 0) }) else setSeat({ cur with stage = #ShieldBonus; shieldBonus = freshCall(i, 1, 0) });
+      };
+      // An approve sets the allowance (it does not add to it), so a fresh one is safe.
+      case (?#Err(#TooOld or #Expired(_))) again(true);
+      case (?#Err(#BadFee({ expected_fee }))) { setFee(icpLedger, expected_fee); again(true) };
+      case (?#Err(#InsufficientFunds(_))) setSeat({ cur with stage = #Refunding("the seat's account cannot pay the approve for the " # which # " note") });
+      case (?#Err(_)) again(false);
+      case null again(false);
+    };
+  };
+
+  /// Shield one of the seat's notes into the pool from the seat's subaccount. The same
+  /// arguments are repeated until the pool answers for them; an intent of this splitter's left pending is
+  /// driven with resume_shield first.
+  func seatShield(c : T.Campaign, x : T.Seat, fee : Nat, deposit : Bool) : async* () {
+    let pool = poolOf(c);
+    let call = if deposit x.shieldDeposit else x.shieldBonus;
+    let note = if deposit x.depositNote else x.bonusNote;
+    let value : Nat64 = if deposit x.deposit else Nat64.fromNat(c.params.bonus);
+    let waiting = switch (call.last) {
+      case (?l) Text.startsWith(l, #text "PENDING:") or l == "REJECT:pending-token-mutation" or Text.startsWith(l, #text "rejected:");
+      case null false;
+    };
+    var answer : ?{ outcome : Text; verifier : Text } = null;
+    try {
+      if (waiting) {
+        let r = await pool.resume_shield();
+        if (r.outcome != "REJECT:no-pending-shield" and r.outcome != "REJECT:not-pending-owner") {
+          answer := ?{ outcome = r.outcome; verifier = r.verifier_outcome };
+        };
+      };
+      if (answer == null) {
+        // A pool with the hardening release checks a proof only when the check is paid for, or
+        // the call carries work. The splitter pays the pool's own price, so its notes never
+        // spend the pool's free-path budget. A pool without a price does not charge for checks.
+        let price : Nat = try {
+          switch ((await pool.forged_proof_guard_status()).settings) { case (?s) Nat64.toNat(s.verify_price); case null 0 };
+        } catch (_) { 0 };
+        if (price > MAX_PROOF_PRICE) throw Error.reject("the pool's proof price of " # Nat.toText(price) # " cycles is above the splitter's cap of " # Nat.toText(MAX_PROOF_PRICE));
+        let r = await (with cycles = price) pool.shield({
+          client_nonce = call.nonce; commitment = note.commitment; created_at_time = call.createdAt;
+          ephemeral_key = note.ephemeral_key; from_subaccount = ?L.campaignSeatSubaccount(x.index);
+          note_ciphertext = note.note_ciphertext; proof_hex = note.proof_hex; value; work = null;
+        });
+        answer := ?{ outcome = r.outcome; verifier = r.verifier_outcome };
+      };
+    } catch (e) {
+      answer := ?{ outcome = "rejected: " # Error.message(e); verifier = "" };
+    };
+    let cur = switch (Map.get(seats, Nat.compare, x.index)) { case (?y) y; case null return };
+    let a = switch (answer) { case (?a) a; case null return };
+    let tries = call.attempts + 1;
+    let put = func(k : T.ShieldCall) { if deposit setSeat({ cur with shieldDeposit = k }) else setSeat({ cur with shieldBonus = k }) };
+    let which = if deposit "deposit" else "bonus";
+    if (Text.startsWith(a.outcome, #text "rejected:")) { put({ call with attempts = tries; last = ?a.outcome }); return };
+    switch (L.classifyShield(a.outcome, a.verifier)) {
+      case (#Done) {
+        if deposit {
+          setSeat({ cur with depositShielded = true; shieldDeposit = { call with last = ?a.outcome }; stage = #Qualifying; qualifiesAt = Time.now() + c.params.qualifySeconds * NS });
+        } else {
+          setSeat({ cur with bonusShielded = true; shieldBonus = { call with last = ?a.outcome }; stage = #Done });
+        };
+      };
+      case (#Pending or #Busy or #Retry) put({ call with attempts = tries; last = ?a.outcome });
+      case (#NoEffect) {
+        if (tries >= MAX_SHIELD_NO_EFFECT) {
+          put({ call with attempts = tries; last = ?a.outcome });
+          let y = switch (Map.get(seats, Nat.compare, x.index)) { case (?y) y; case null return };
+          setSeat({ y with stage = #Refunding("the pool could not take the " # which # " note: " # a.outcome) });
+        } else {
+          // The pool moved nothing for these arguments: a fresh intent is safe.
+          let k = freshCall(x.index, if deposit 0 else 1, tries);
+          put({ k with attempts = tries; last = ?a.outcome });
+        };
+      };
+      case (#Refused) {
+        put({ call with attempts = tries; last = ?a.outcome });
+        let y = switch (Map.get(seats, Nat.compare, x.index)) { case (?y) y; case null return };
+        let why = "the pool refused the " # which # " note: " # a.outcome;
+        // Only a refused deposit note is charged: its proof is the joiner's, and the check cost
+        // the splitter the pool's price. A refused bonus note is refunded whole.
+        if (deposit and c.params.refusedNoteCharge > 0) setSeat({ y with stage = #Charging(why) }) else setSeat({ y with stage = #Refunding(why) });
+      };
+    };
+  };
+
+  // ── The floor, from the pool account's history ────────────────────────────────────
+
+  func indexOf(c : T.Campaign) : I.IcpIndex { actor (Principal.toText(c.params.index)) };
+  func campaignPoolAccount(p : T.CampaignParams) : T.Account { { owner = p.pool; subaccount = p.poolSubaccount } };
+
+  /// When the seat's deposit counts in the floor and its bonus is at stake.
+  func seatWindow(p : T.CampaignParams, x : T.Seat) : ?T.SeatWindow {
+    if (x.qualifiesAt == 0) return null;
+    // A seat a shield took before the opening counts from that shield's own ledger time.
+    let delay = if (x.earlier != null) 0 else COUNT_DELAY_SECONDS * NS;
+    ?{ index = x.index; from = x.qualifiesAt - p.qualifySeconds * NS + delay; until = x.qualifiesAt; deposit = Nat64.toNat(x.deposit) };
+  };
+
+  // A catch-up in progress (transient: an upgrade restarts it from history.lastBlock).
+  transient var walkOn : Bool = false;
+  transient var walkThrough : Int = 0;
+  transient var walkBalance : ?Nat = null;
+  transient var walkCursor : ?Nat64 = null;
+  transient var walkReached : Bool = false;
+  transient let walkGot = List.empty<T.HistoryTx>();
+  transient let walkShields = List.empty<{ block : Nat64; at : Int; from : Text; amount : Nat }>();
+
+  func setHistory(f : T.History -> T.History) {
+    switch (campaign) { case (?c) campaign := ?{ c with history = f(c.history) }; case null {} };
+  };
+  func historyStop(why : Text) {
+    walkOn := false;
+    List.clear(walkGot);
+    List.clear(walkShields);
+    setHistory(func(h) { { h with error = ?why } });
+  };
+
+  /// Whether the history needs catching up on now: a catch-up is under way; or the daily one
+  /// is due while the campaign can still take or judge a seat; or a seat's qualifying time is up
+  /// and the history has not reached its end.
+  func historyDue(c : T.Campaign, now : Int) : Bool {
+    if (walkOn) return true;
+    var judging = false;
+    var waiting = false;
+    for (x in Map.values(seats)) {
+      if (atStake(x.stage)) {
+        judging := true;
+        if (now >= x.qualifiesAt and c.history.through < x.qualifiesAt) waiting := true;
+      };
+    };
+    // Until the history reaches the opening, the shields made before it have not all taken
+    // their seats, and no one can join.
+    if (c.history.through < c.openedAt) waiting := true;
+    if (waiting and now >= lastSyncTry + RETRY_SECONDS * NS) return true;
+    (judging or windowOpen(c)) and now >= nextSyncAt;
+  };
+
+  /// Catch up on the pool account's history and judge every moment of it against the floor.
+  ///
+  /// A catch-up starts from the index's progress: the time of the newest ledger block it holds,
+  /// less 1 ns, bounds the stretch (`walkThrough`), since every block up to that time is in the
+  /// index and any later block is later. The account's transactions are then read newest first
+  /// back to the last one gone through, a few pages per tick. When that is reached they must add
+  /// up, from the last balance, to the index's own balance; then those up to the bound are gone
+  /// through in block order (L.floorPass), and the rest wait for the next catch-up.
+  func syncHistory() : async* () {
+    let c = switch (campaign) { case (?c) c; case null return };
+    let now = Time.now();
+    if (not historyDue(c, now)) return;
+    if (not walkOn) {
+      lastSyncTry := now;
+      let n = Nat64.toNat((await indexOf(c).status()).num_blocks_synced);
+      if (n == 0) { historyStop("the index holds no block yet"); return };
+      let q = await (actor (Principal.toText(icpLedger)) : I.IcpBlocks).query_blocks({ start = Nat64.fromNat(n - 1); length = 1 });
+      if (q.blocks.size() == 0 or Nat64.toNat(q.first_block_index) != n - 1) {
+        historyStop("the ICP ledger did not return block " # Nat.toText(n - 1) # ", the index's newest; it is archived, so the index is far behind");
+        return;
+      };
+      walkOn := true;
+      walkThrough := Nat64.toNat(q.blocks[0].timestamp.timestamp_nanos) - 1;
+      walkBalance := null;
+      walkCursor := null;
+      walkReached := false;
+      List.clear(walkGot);
+      List.clear(walkShields);
+    };
+    let h = c.history;
+    var pages = 0;
+    while (not walkReached and pages < HISTORY_PAGES_PER_TICK) {
+      pages += 1;
+      let start = switch (walkCursor) { case (?b) ?Nat64.toNat(b); case null null };
+      let page = switch (await indexOf(c).get_account_transactions({ account = campaignPoolAccount(c.params); start; max_results = HISTORY_PAGE })) {
+        case (#Ok(x)) x;
+        case (#Err(e)) { historyStop("the index answered: " # e.message); return };
+      };
+      if (walkBalance == null) walkBalance := ?Nat64.toNat(page.balance);
+      label each for (tx in page.transactions.values()) {
+        switch (walkCursor) {
+          case (?b) if (tx.id >= b) { historyStop("the index returned block " # Nat64.toText(tx.id) # " after block " # Nat64.toText(b) # ", out of order"); return };
+          case null {};
+        };
+        switch (h.lastBlock) {
+          case (?b) if (tx.id <= b) {
+            if (tx.id != b) { historyStop("the index no longer lists block " # Nat64.toText(b) # ", the last one gone through"); return };
+            walkReached := true;
+            break each;
+          };
+          case null {};
+        };
+        let at = switch (tx.transaction.timestamp) {
+          case (?t) Nat64.toNat(t.timestamp_nanos);
+          case null { historyStop("the index gives block " # Nat64.toText(tx.id) # " no time"); return };
+        };
+        let e = L.txEffect(tx.transaction.operation, h.account, h.treasury);
+        List.add(walkGot, { block = tx.id; at; raw = e.raw; counted = e.counted });
+        switch (L.reservable(tx.transaction.operation, h.account, L.accountHex(c.params.pool, null), c.params.minDeposit)) {
+          case (?r) List.add(walkShields, { block = tx.id; at; from = r.from; amount = r.amount });
+          case null {};
+        };
+        walkCursor := ?tx.id;
+      };
+      if (not walkReached) {
+        let oldest = switch (walkCursor, page.oldest_tx_id) { case (?b, ?o) b == o; case (null, null) true; case _ false };
+        if (page.transactions.size() == 0 or oldest) {
+          switch (h.lastBlock) {
+            case (?b) { historyStop("the index's history of the pool account does not reach back to block " # Nat64.toText(b)); return };
+            case null walkReached := true;
+          };
+        };
+      };
+    };
+    if (not walkReached) return;
+    // Every transaction since the last one gone through is in hand, newest first.
+    let all = Array.reverse(List.toArray(walkGot));
+    let shields = Array.reverse(List.toArray(walkShields));
+    let balance = switch (walkBalance) { case (?b) b; case null 0 };
+    walkOn := false;
+    List.clear(walkGot);
+    List.clear(walkShields);
+    var sum : Int = h.raw;
+    var prev : Int = 0;
+    for (x in all.values()) {
+      if (x.at < prev) { historyStop("block " # Nat64.toText(x.block) # " is earlier than the block before it"); return };
+      prev := x.at;
+      sum += x.raw;
+    };
+    if (sum != balance) {
+      historyStop("the pool account's transactions add up to " # Int.toText(sum) # " e8s, but the index's balance is " # Nat.toText(balance) # " e8s");
+      return;
+    };
+    let through = Int.max(walkThrough, h.through);
+    let take = Array.filter<T.HistoryTx>(all, func(x) { x.at <= through });
+    let c0 = switch (campaign) { case (?c) c; case null return };
+    // The shields made from countsFrom until the opening take their seats, in block order,
+    // before this stretch is judged: each counts from its own block, which is later than
+    // every moment judged before (the index did not hold it then).
+    for (x in shields.values()) {
+      if (x.at <= through and x.at >= c0.params.countsFrom and x.at < c0.openedAt) reserveSeat(c0.params, x);
+    };
+    let c1 = switch (campaign) { case (?c) c; case null return };
+    let windows = Array.filterMap<T.Seat, T.SeatWindow>(Iter.toArray(Map.values(seats)), func(x) { seatWindow(c1.params, x) });
+    let breached = Array.filterMap<T.Seat, Nat>(Iter.toArray(Map.values(seats)), func(x) { if (x.breach != null) ?x.index else null });
+    switch (L.floorPass({ openValue = c1.openValue; floorBps = c1.params.floorBps; after = h.through; through; value = h.value; windows; breached; txs = take; closest = h.closest })) {
+      case (#err(e)) historyStop(e);
+      case (#ok(r)) {
+        for ((k, reading) in r.breaches.values()) {
+          switch (Map.get(seats, Nat.compare, k)) { case (?y) if (y.breach == null) setSeat({ y with breach = ?reading }); case null {} };
+        };
+        var raw : Int = h.raw;
+        for (x in take.values()) raw += x.raw;
+        let last = if (take.size() > 0) ?take[take.size() - 1].block else h.lastBlock;
+        setHistory(func(h0) {
+          { h0 with lastBlock = last; raw = Int.abs(raw); value = r.value; through; transactions = h0.transactions + take.size(); below = h0.below + r.below; closest = r.closest; syncedAt = now; error = null };
+        });
+        nextSyncAt := now + SYNC_SECONDS * NS;
+      };
+    };
+  };
+
+  /// A shield made from countsFrom until the opening takes a seat, while seats are left: one
+  /// per paying account, the first in block order.
+  func reserveSeat(p : T.CampaignParams, x : { block : Nat64; at : Int; from : Text; amount : Nat }) {
+    if (seatsCounted() >= p.seats) return;
+    for (y in Map.values(seats)) {
+      switch (y.earlier) { case (?e) if (e.block == x.block or e.from == x.from) return; case null {} };
+    };
+    let i = nextSeat;
+    nextSeat += 1;
+    let none = { createdAt = 0 : Nat64; attempts = 0 };
+    let empty : T.Note = { commitment = ""; ephemeral_key = ""; note_ciphertext = ""; proof_hex = "" };
+    setSeat({
+      // Until its payer claims it, the seat's owner is its own account: an unclaimed seat
+      // moves no money, it is only forfeited.
+      index = i; owner = seatAccount(i); deposit = Nat64.fromNat(x.amount);
+      depositNote = empty; bonusNote = empty; joinedAt = x.at; qualifiesAt = x.at + p.qualifySeconds * NS;
+      pull = none; approve = none; funding = none; approveBonus = none;
+      shieldDeposit = freshCall(i, 0, 0); shieldBonus = freshCall(i, 1, 0); charge = null; refund = null;
+      depositShielded = true; bonusShielded = false; breach = null; stage = #Unclaimed;
+      earlier = ?{ block = x.block; from = x.from };
+    });
+  };
+
+  public type ClaimArgs = { block : Nat64; from_subaccount : ?Blob; bonus_note : T.Note };
+
+  /// Claim the seat a shield made before the opening took: the caller names the shield's ICP
+  /// ledger block and the subaccount it was paid from (the caller's own account must be the
+  /// one that paid it), and gives the bonus note, built by the app for the pool's `shield`.
+  public shared ({ caller }) func campaign_claim_deposit(a : ClaimArgs) : async { #ok : Text; #err : Text } {
+    let c = switch (campaign) { case (?c) c; case null return #err("no campaign is open") };
+    let shape = try { await poolOf(c).get_note_shape() } catch (e) { return #err("the pool did not answer: " # Error.message(e)) };
+    var found : ?T.Seat = null;
+    for (y in Map.values(seats)) { switch (y.earlier) { case (?e) if (e.block == a.block) found := ?y; case null {} } };
+    let seat = switch (found) {
+      case (?y) ?{ unclaimed = (switch (y.stage) { case (#Unclaimed) true; case _ false }); qualifiesAt = y.qualifiesAt; paidFrom = switch (y.earlier) { case (?e) e.from; case null "" } };
+      case null null;
+    };
+    let facts : L.ClaimFacts = {
+      caller; self = self(); now = Time.now(); seat; callerAccount = L.accountHex(caller, a.from_subaccount);
+      fromSubaccount = a.from_subaccount; hasSeat = Map.containsKey(seatOf, Principal.compare, caller); note = a.bonus_note; shape;
+    };
+    switch (L.claimRefusal(c.params, facts)) { case (?why) return #err(why); case null {} };
+    let x = switch (found) { case (?y) y; case null return #err("no seat was taken by a shield at that ledger block") };
+    setSeat({ x with owner = { owner = caller; subaccount = a.from_subaccount }; bonusNote = a.bonus_note; stage = #Qualifying });
+    Map.add(seatOf, Principal.compare, caller, x.index);
+    #ok("seat " # Nat.toText(x.index) # " claimed; the deposit has counted since ICP ledger block " # Nat64.toText(a.block) # "; the bonus is paid at " # Int.toText(x.qualifiesAt) # " (ns) if the pool keeps the campaign floor until then");
+  };
+
+  /// When the window has closed and every seat is settled (none can still be paid, none is
+  /// being charged), what is left of the budget goes back to the SNS treasury. The budget only
+  /// moves by this code's transactions, so its balance then is all that is left.
+  func driveReturn(b : T.Binding) : async* () {
+    if (returnBusy) return;
+    let c = switch (campaign) { case (?c) c; case null return };
+    if (windowOpen(c) or toBeFunded() > 0 or charging()) return;
+    switch (c.returned) { case (?r) if (r.landed) return; case null {} };
+    let fee = switch (feeOf(icpLedger)) { case (?f) f; case null return };
+    returnBusy := true;
+    try {
+      let bal = await icpActor().icrc1_balance_of(budgetAccount());
+      let c1 = switch (campaign) { case (?c) c; case null return };
+      if (bal <= fee) { campaign := ?{ c1 with returned = ?{ tx = freshTx(); amount = 0; landed = true } }; return };
+      let ret = switch (c1.returned) {
+        case (?r) if (r.amount + fee == bal) r else ({ tx = freshTx(); amount = bal - fee; landed = false });
+        case null ({ tx = freshTx(); amount = bal - fee; landed = false });
+      };
+      campaign := ?{ c1 with returned = ?ret };
+      let r = try {
+        ?(await icpActor().icrc1_transfer({
+          from_subaccount = ?L.campaignBudgetSubaccount(); to = { owner = b.governance; subaccount = null };
+          amount = ret.amount; fee = ?fee; memo = ?Text.encodeUtf8("campaign-return"); created_at_time = ?ret.tx.createdAt;
+        }))
+      } catch (_) { null };
+      let c2 = switch (campaign) { case (?c) c; case null return };
+      let next = switch (r) {
+        case (?res) switch (txResult(res)) {
+          case (#landed) ?{ ret with landed = true };
+          case (#badFee(f)) { setFee(icpLedger, f); null };
+          case (#tooOld or #insufficient) null;
+          case (#retry(_) or #failed(_)) ?{ ret with tx = { ret.tx with attempts = ret.tx.attempts + 1 } };
+        };
+        case null ?{ ret with tx = { ret.tx with attempts = ret.tx.attempts + 1 } };
+      };
+      campaign := ?{ c2 with returned = next };
+    } finally { returnBusy := false };
+  };
+
+  func driveCampaign(b : T.Binding) : async* () {
+    let c = switch (campaign) { case (?c) c; case null return };
+    // A catch-up that fails decides nothing: no seat is judged on a stretch not gone through.
+    try { await* syncHistory() } catch (e) { historyStop("a call failed: " # Error.message(e)) };
+    var n = 0;
+    for ((i, x) in Iter.toArray(Map.entries(seats)).values()) {
+      let live = switch (x.stage) { case (#Done or #Forfeited(_) or #Refunded(_)) false; case (#Qualifying or #Unclaimed) Time.now() >= x.qualifiesAt; case _ true };
+      if (live and n < SEATS_PER_TICK) { n += 1; await* driveSeat(i) };
+    };
+    await* driveReturn(b);
+  };
+
+  public type JoinArgs = { from_subaccount : ?Blob; deposit : Nat64; deposit_note : T.Note; bonus_note : T.Note };
+
+  /// Take a seat. Before calling, approve the splitter (spender: this canister, no subaccount)
+  /// for the deposit plus three ledger fees: the splitter pulls the deposit and two fees into
+  /// the seat's own subaccount (they pay the pool's approve and the deposit note's
+  /// transfer_from), and the ledger charges the pull's fee. The two notes are built by the
+  /// joiner's app for the pool's `shield`: one worth the deposit, one worth the bonus. The
+  /// deposit goes into the pool in this call when nothing is in the way, else on the next ticks.
+  public shared ({ caller }) func campaign_join(args : JoinArgs) : async { #ok : Text; #err : Text } {
+    let c = switch (campaign) { case (?c) c; case null return #err("no campaign is open") };
+    if (binding == null) return #err("not bound to an SNS yet");
+    if (feeOf(icpLedger) == null) return #err("the ICP fee has not been read yet");
+    let shape = try { await poolOf(c).get_note_shape() } catch (e) { return #err("the pool did not answer: " # Error.message(e)) };
+    let c1 = switch (campaign) { case (?c) c; case null return #err("no campaign is open") };
+    let facts = {
+      caller; self = self(); now = Time.now(); openedAt = c1.openedAt; closesAt = c1.closesAt;
+      seatsTaken = seatsCounted(); hasSeat = Map.containsKey(seatOf, Principal.compare, caller);
+      deposit = Nat64.toNat(args.deposit); fromSubaccount = args.from_subaccount;
+      notes = [args.deposit_note, args.bonus_note]; shape; historyReady = c1.history.through >= c1.openedAt;
+    };
+    switch (L.joinRefusal(c1.params, facts)) { case (?why) return #err(why); case null {} };
+    let i = nextSeat;
+    nextSeat += 1;
+    let none = { createdAt = 0 : Nat64; attempts = 0 };
+    setSeat({
+      index = i; owner = { owner = caller; subaccount = args.from_subaccount }; deposit = args.deposit;
+      depositNote = args.deposit_note; bonusNote = args.bonus_note; joinedAt = Time.now(); qualifiesAt = 0;
+      pull = freshTx(); approve = none; funding = none; approveBonus = none;
+      shieldDeposit = freshCall(i, 0, 0); shieldBonus = freshCall(i, 1, 0); charge = null; refund = null;
+      depositShielded = false; bonusShielded = false; breach = null; stage = #Pulling; earlier = null;
+    });
+    Map.add(seatOf, Principal.compare, caller, i);
+    // Drive the seat until its deposit is in the pool, or it stops moving (the tick goes on).
+    var steps = 0;
+    label drive while (steps < 4) {
+      let before = switch (Map.get(seats, Nat.compare, i)) { case (?x) x.stage; case null break drive };
+      switch (before) { case (#Pulling or #Approving or #ShieldDeposit) {}; case _ break drive };
+      await* driveSeat(i);
+      steps += 1;
+      let after = switch (Map.get(seats, Nat.compare, i)) { case (?x) x.stage; case null break drive };
+      if (after == before) break drive;
+    };
+    let n = Nat.toText(i);
+    switch (Map.get(seats, Nat.compare, i)) {
+      case null #err("the deposit could not be pulled (check the approval: the deposit plus three ledger fees); the seat is free again");
+      case (?x) switch (x.stage) {
+        case (#Pulling) #ok("seat " # n # " taken; the deposit is being pulled and is retried until it lands");
+        case (#Approving or #ShieldDeposit) #ok("seat " # n # " taken; the deposit is being put into the pool and is retried until it lands");
+        case (#Qualifying) #ok("seat " # n # " taken; the deposit is in the pool as your note; the bonus is paid at " # Int.toText(x.qualifiesAt) # " (ns) if the pool keeps the campaign floor until then");
+        case (#Charging(why)) #err(why # "; the deposit is refunded, less the refused-note charge");
+        case (#Refunding(why) or #Refunded(why)) #err(why # "; the deposit is refunded");
+        case (#Funding or #ApprovingBonus or #ShieldBonus or #Done or #Forfeited(_) or #Unclaimed) #ok("seat " # n # ": " # debug_show (x.stage));
+      };
+    };
+  };
+
+  /// Where the pool account's history starts for the campaign, or why it cannot open: the
+  /// account's balance at countsFrom (the floor's base) and its last transaction before then,
+  /// the balance now, and the shields from countsFrom that would take a seat now.
+  type Opening = { value : Nat; lastBlock : ?Nat64; account : Text; treasury : Text; balance : Nat; transactions : Nat; shields : [(Nat64, Nat)] };
+
+  /// Goes through the pool account's whole history, newest first, from the index, folding
+  /// each page with `L.openingPage` (complete, in order, down to the account's first
+  /// transaction) and closing it with `L.openingResult` (it adds up to the index's balance).
+  func openingWalk(p : T.CampaignParams, index : I.IcpIndex, acct : T.Account, account : Text, treasury : Text) : async* { #ok : Opening; #err : Text } {
+    let spender = L.accountHex(p.pool, null);
+    var f = L.openingStart;
+    var pages = 0;
+    label walk loop {
+      if (pages >= MAX_OPEN_PAGES) return #err("the pool account's history is longer than " # Nat.toText(MAX_OPEN_PAGES) # " index pages");
+      pages += 1;
+      let page = switch (await index.get_account_transactions({ account = acct; start = switch (f.cursor) { case (?b) ?Nat64.toNat(b); case null null }; max_results = HISTORY_PAGE })) {
+        case (#Ok(x)) x;
+        case (#Err(e)) return #err("the index answered: " # e.message);
+      };
+      switch (L.openingPage(p, account, treasury, spender, f, page)) {
+        case (#err(w)) return #err(w);
+        case (#more(g)) f := g;
+        case (#done(g)) { f := g; break walk };
+      };
+    };
+    switch (L.openingResult(p, f)) {
+      case (#err(w)) #err(w);
+      case (#ok(o)) #ok({ value = o.value; lastBlock = o.lastBlock; account; treasury; balance = o.balance; transactions = o.transactions; shields = o.shields });
+    };
+  };
+  func campaignCheck(p : T.CampaignParams) : async* { #ok : Opening; #err : Text } {
+    if (campaign != null) return #err("a campaign has already been opened");
+    let fee = switch (feeOf(icpLedger)) { case (?f) f; case null return #err("the ICP fee has not been read yet") };
+    switch (L.campaignParamsRefusal(p, fee)) { case (?w) return #err(w); case null {} };
+    if (Array.find<T.FeeLedger>(ledgers, func(l) { Principal.equal(l.zkLedger, p.pool) and Principal.equal(l.token, icpLedger) }) == null) {
+      return #err("the pool must be a shielded ICP ledger on the splitter's list");
+    };
+    let need = L.campaignBudgetNeed(p, fee);
+    let bal = try { await icpActor().icrc1_balance_of(budgetAccount()) } catch (e) { return #err("the ICP ledger did not answer: " # Error.message(e)) };
+    if (bal < need) return #err("the campaign budget account holds " # Nat.toText(bal) # " e8s; it must hold " # Nat.toText(need) # " (every seat's bonus and fees, and the final return's fee) before the campaign opens");
+    // The index must serve the splitter's own ICP ledger.
+    let index : I.IcpIndex = actor (Principal.toText(p.index));
+    let served = try { await index.ledger_id() } catch (e) { return #err("the index did not answer: " # Error.message(e)) };
+    if (not Principal.equal(served, icpLedger)) return #err("the index serves " # Principal.toText(served) # ", not the splitter's ICP ledger");
+    // The account must be the pool's: it holds at least what the pool says it holds at rest
+    // (its value and its unswept fees). The pool's treasury, where sweeps go, is another account.
+    let custody = try { await (actor (Principal.toText(p.pool)) : I.PoolCustody).protocol_fee_status() } catch (e) {
+      return #err("the pool did not answer protocol_fee_status: " # Error.message(e));
+    };
+    let acct = campaignPoolAccount(p);
+    if (Principal.equal(custody.treasury_account.owner, acct.owner) and custody.treasury_account.subaccount == acct.subaccount) {
+      return #err("the pool's treasury account is the pool account itself");
+    };
+    let held = try { await icpActor().icrc1_balance_of(acct) } catch (e) { return #err("the ICP ledger did not answer: " # Error.message(e)) };
+    if (held < custody.pool_custody_at_rest or held == 0) {
+      return #err("the account holds " # Nat.toText(held) # " e8s, less than the " # Nat.toText(custody.pool_custody_at_rest) # " the pool holds at rest: it is not the pool's account");
+    };
+    switch (L.countsFromRefusal(p, Time.now())) { case (?w) return #err(w); case null {} };
+    // The starting point: the account's balance at countsFrom and its last transaction
+    // before then, from its whole history.
+    try {
+      await* openingWalk(p, index, acct, L.accountHex(acct.owner, acct.subaccount), L.accountHex(custody.treasury_account.owner, custody.treasury_account.subaccount));
+    } catch (e) { #err("the index did not answer: " # Error.message(e)) };
+  };
+  public shared func validate_open_campaign(p : T.CampaignParams) : async Validation {
+    switch (await* campaignCheck(p)) {
+      case (#err(w)) check(?w, "");
+      case (#ok(o)) {
+        var seen = "";
+        for ((b, amount) in o.shields.values()) seen := seen # (if (seen == "") "" else ", ") # "block " # Nat64.toText(b) # " (" # Nat.toText(amount) # " e8s)";
+        check(null, "open a deposit campaign: " # debug_show (p) # "; from the ICP index now: the pool account holds " # Nat.toText(o.balance) # " e8s (" # Nat.toText(o.transactions) # " transactions, adding up); at the moment the campaign counts from it held " # Nat.toText(o.value) # " e8s, the floor's base; shields since then that take a seat: " # (if (seen == "") "none" else seen) # ". All of it is read again when this executes, and shields made before then are included");
+      };
+    };
+  };
+  public shared ({ caller }) func dao_open_campaign(p : T.CampaignParams) : async () {
+    requireGovernance(caller);
+    let o = switch (await* campaignCheck(p)) { case (#err(w)) Runtime.trap(w); case (#ok(o)) o };
+    let now = Time.now();
+    // The history starts at countsFrom: the first catch-up goes through every transaction
+    // since then, gives the shields their seats and judges them, before anyone can join.
+    let history : T.History = {
+      account = o.account; treasury = o.treasury; lastBlock = o.lastBlock; raw = o.value; value = o.value; through = p.countsFrom - 1;
+      transactions = 0; below = 0; closest = null; syncedAt = now; error = null;
+    };
+    campaign := ?{ params = p; openedAt = now; closesAt = now + p.windowSeconds * NS; openValue = o.value; history; returned = null };
+    nextSyncAt := now;
+  };
+
+  /// Close the window now: no new seat. Seats already taken carry on as they are.
+  func closeCheck() : ?Text {
+    switch (campaign) { case (?c) if (windowOpen(c)) null else ?"the window is already closed"; case null ?"no campaign is open" };
+  };
+  public shared func validate_close_campaign() : async Validation { check(closeCheck(), "close the campaign window now; seats taken carry on") };
+  public shared ({ caller }) func dao_close_campaign() : async () {
+    requireGovernance(caller);
+    switch (closeCheck()) { case (?w) Runtime.trap(w); case null {} };
+    switch (campaign) { case (?c) campaign := ?{ c with closesAt = Time.now() }; case null {} };
+  };
+
+  /// The account a treasury proposal sends the campaign budget to.
+  public query func campaign_funding_account() : async T.Account { budgetAccount() };
+
+  public query func campaign_status() : async { campaign : ?T.Campaign; seatsTaken : Nat; seats : [T.SeatView] } {
+    let views = Array.map<(Nat, T.Seat), T.SeatView>(Iter.toArray(Map.entries(seats)), func((_, x)) {
+      {
+        index = x.index; owner = x.owner; account = seatAccount(x.index); deposit = x.deposit; joinedAt = x.joinedAt; qualifiesAt = x.qualifiesAt;
+        stage = x.stage; depositShielded = x.depositShielded; bonusShielded = x.bonusShielded; breach = x.breach;
+        lastShieldOutcome = if (x.depositShielded) x.shieldBonus.last else x.shieldDeposit.last; earlier = x.earlier;
+      };
+    });
+    { campaign; seatsTaken = seatsCounted(); seats = views };
+  };
+
+  /// The campaign's books against the ledger: the budget must hold every seat's part that may
+  /// still be paid, and the final return's fee.
+  public shared func campaign_books() : async ?{ budget : Nat; committed : Nat; holds : Bool; seatBalances : [(Nat, Nat)] } {
+    if (campaign == null) return null;
+    let fee = switch (feeOf(icpLedger)) { case (?f) f; case null return null };
+    let bal = await icpActor().icrc1_balance_of(budgetAccount());
+    var sb : [(Nat, Nat)] = [];
+    for (i in Iter.toArray(Map.keys(seats)).values()) { sb := Array.concat(sb, [(i, await* seatBalance(i))]) };
+    let c1 = switch (campaign) { case (?c) c; case null return null };
+    let returnedDone = switch (c1.returned) { case (?r) r.landed; case null false };
+    let committedNow = if returnedDone 0 else L.budgetCommitted(c1.params, fee, toBeFunded(), seatsCounted(), windowOpen(c1));
+    ?{ budget = bal; committed = committedNow; holds = bal >= committedNow; seatBalances = sb };
+  };
+
   // ── The tick ──────────────────────────────────────────────────────────────────────
 
   func driveOuts() : async* () {
@@ -1130,6 +1980,7 @@ persistent actor class Splitter(init : T.InitArgs) = this {
             };
           };
           try { await* driveBuy() } catch (e) { notes #= "buy-back: " # Error.message(e) # "; " };
+          try { await* driveCampaign(b) } catch (e) { notes #= "campaign: " # Error.message(e) # "; " };
         };
       };
     } finally {
@@ -1164,12 +2015,15 @@ persistent actor class Splitter(init : T.InitArgs) = this {
     #validate_update_config : Any; #dao_update_config : Any; #validate_add_ledger : Any; #dao_add_ledger : Any;
     #validate_remove_ledger : Any; #dao_remove_ledger : Any; #validate_withdraw_reserve : Any; #dao_withdraw_reserve : Any;
     #validate_resolve_transfer : Any; #dao_resolve_transfer : Any; #validate_resolve_buy : Any; #dao_resolve_buy : Any;
+    #validate_set_yield_account : Any; #dao_set_yield_account : Any;
+    #validate_open_campaign : Any; #dao_open_campaign : Any; #validate_close_campaign : Any; #dao_close_campaign : Any;
+    #campaign_join : Any; #campaign_claim_deposit : Any; #campaign_books : Any; #campaign_status : Any; #campaign_funding_account : Any;
     #getConfig : Any; #getBinding : Any; #status : Any; #neuronAccounts : Any; #transfers : Any; #periods : Any;
     #snapshot : Any; #ballotRecord : Any; #buyStats : Any; #books : Any;
   } }) : Bool {
     switch (msg) {
-      case (#claim _) not Principal.isAnonymous(caller);
-      case (#tick _ or #bind _ or #reconcile _) false;
+      case (#claim _ or #campaign_join _ or #campaign_claim_deposit _) not Principal.isAnonymous(caller);
+      case (#tick _ or #bind _ or #reconcile _ or #campaign_books _) false;
       case _ true;
     };
   };
@@ -1362,6 +2216,60 @@ persistent actor class Splitter(init : T.InitArgs) = this {
     buy := null;
   };
 
+  /// Where a token's private holders' share is paid. `to = null` stops the payments: the share
+  /// then stays in the private holders' reserve. Two destinations are accepted:
+  /// - the account the token's own shielded ledger names as its yield account (it folds what
+  ///   arrives there into its holders' backing), read from that ledger when the proposal is
+  ///   checked and again when it executes;
+  /// - for ICP only, the SNS treasury (governance's main account), which can always move it.
+  /// Anything else is refused, so the share can never be sent where nothing can use it.
+  public type YieldSetting = { token : Principal; to : ?T.Account };
+  func yieldCheck(y : YieldSetting) : async* ?Text {
+    if (not Map.containsKey(tokenFee, Principal.compare, y.token)) return ?"this token is not known to the splitter";
+    let to = switch (y.to) { case (?a) a; case null return null };
+    if (not validSubaccount(to)) return ?"a subaccount must be 32 bytes";
+    switch (binding) {
+      case (?b) {
+        if (Principal.equal(to.owner, b.governance)) {
+          if (not Principal.equal(y.token, icpLedger)) return ?"only ICP may be paid to the SNS treasury";
+          if (to.subaccount != null) return ?"the SNS treasury is governance's main account (no subaccount)";
+          return null;
+        };
+      };
+      case null return ?"not bound to an SNS yet";
+    };
+    let l = switch (Array.find<T.FeeLedger>(ledgers, func(x) { Principal.equal(x.zkLedger, to.owner) })) {
+      case (?l) l;
+      case null return ?"the destination is neither the SNS treasury nor a shielded ledger on the list";
+    };
+    if (not Principal.equal(l.token, y.token)) return ?"that shielded ledger holds another token";
+    let named = try { await (with timeout = ZK_CALL_TIMEOUT_SECONDS) (actor (Principal.toText(l.zkLedger)) : I.YieldPool).yield_account() } catch (e) {
+      return ?("the shielded ledger does not name a yield account: " # Error.message(e));
+    };
+    let same = Principal.equal(named.owner, to.owner) and (switch (named.subaccount, to.subaccount) {
+      case (?a, ?b) Blob.equal(a, b);
+      case (null, null) true;
+      case _ false;
+    });
+    if (not same) return ?"the shielded ledger names another account as its yield account";
+    null;
+  };
+  public shared func validate_set_yield_account(y : YieldSetting) : async Validation {
+    let why = await* yieldCheck(y);
+    check(why, switch (y.to) {
+      case (?a) "pay the private holders' share of " # Principal.toText(y.token) # " to " # debug_show (a) # " from the next period";
+      case null "stop paying the private holders' share of " # Principal.toText(y.token) # "; it stays in the reserve";
+    });
+  };
+  public shared ({ caller }) func dao_set_yield_account(y : YieldSetting) : async () {
+    requireGovernance(caller);
+    switch (await* yieldCheck(y)) { case (?w) Runtime.trap(w); case null {} };
+    switch (y.to) {
+      case (?a) Map.add(yieldAccounts, Principal.compare, y.token, a);
+      case null Map.remove(yieldAccounts, Principal.compare, y.token);
+    };
+  };
+
   // ── Reading the splitter ──────────────────────────────────────────────────────────
 
   public query func getConfig() : async {
@@ -1417,15 +2325,17 @@ persistent actor class Splitter(init : T.InitArgs) = this {
   };
 
   /// The committed side of the books, per token.
-  public query func books() : async [{
-    token : Principal; fee : ?Nat; owed : Nat; daoReserve : Nat; buybackReserve : Nat; inFlight : Nat;
-    paidClaims : Nat; paidTreasury : Nat; paidReserves : Nat;
-  }] {
-    Array.map<Principal, { token : Principal; fee : ?Nat; owed : Nat; daoReserve : Nat; buybackReserve : Nat; inFlight : Nat; paidClaims : Nat; paidTreasury : Nat; paidReserves : Nat }>(tokens(), func(t) {
+  public type BookLine = {
+    token : Principal; fee : ?Nat; owed : Nat; daoReserve : Nat; buybackReserve : Nat; shieldedReserve : Nat;
+    inFlight : Nat; paidClaims : Nat; paidTreasury : Nat; paidReserves : Nat; paidYield : Nat; yieldAccount : ?T.Account;
+  };
+  public query func books() : async [BookLine] {
+    Array.map<Principal, BookLine>(tokens(), func(t) {
       {
         token = t; fee = feeOf(t); owed = get0(owed, t) + get0(queuedCredits, t); daoReserve = get0(daoReserve, t);
-        buybackReserve = get0(buybackReserve, t); inFlight = get0(inFlight, t);
+        buybackReserve = get0(buybackReserve, t); shieldedReserve = get0(shieldedReserve, t); inFlight = get0(inFlight, t);
         paidClaims = get0(paidClaims, t); paidTreasury = get0(paidTreasury, t); paidReserves = get0(paidReserves, t);
+        paidYield = get0(paidYield, t); yieldAccount = Map.get(yieldAccounts, Principal.compare, t);
       };
     });
   };
@@ -1440,7 +2350,7 @@ persistent actor class Splitter(init : T.InitArgs) = this {
       let u = uncertain(t);
       out := Array.concat(out, [{
         token = t; balance = bal; owed = get0(owed, t) + get0(queuedCredits, t);
-        reserves = get0(daoReserve, t) + get0(buybackReserve, t); inFlight = get0(inFlight, t);
+        reserves = get0(daoReserve, t) + get0(buybackReserve, t) + get0(shieldedReserve, t); inFlight = get0(inFlight, t);
         consistent = m != null; uncertain = u; holds = bal + u >= c; unshared = if (bal >= c) bal - c else 0;
       }]);
     };

@@ -1,0 +1,23 @@
+# The deposit campaign against the live pool module and the live ICP ledger module.
+# Builds against a snapshot of the pool repository (its soak harness, circuit and fixtures):
+#   git -C <pool repo> archive <rev> | tar -x -C ../../../zk-swapbuild-runs/snap-<rev>
+# The snapshot used: 82d3d53db. Cargo.lock starts from the snapshot's soak/Cargo.lock.
+[package]
+name = "mpv-pool-campaign"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "splitter_campaign_battery"
+path = "src/bin/splitter_campaign_battery.rs"
+
+[dependencies]
+soak = { path = "../../../zk-swapbuild-runs/snap-82d3d53db/soak" }
+common = { path = "../../../zk-swapbuild-runs/snap-82d3d53db/circuit/common", features = ["bls12-381"] }
+candid = { version = "0.10", features = ["value"] }
+pocket-ic = "=13.0.0"
+ark-ff = "0.5"
+serde_json = "1"
+
+[workspace]

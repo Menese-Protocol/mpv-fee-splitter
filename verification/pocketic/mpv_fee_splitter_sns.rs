@@ -17,6 +17,9 @@
 //!
 //! Environment: as run_redemption_sim.sh for the NNS/SNS modules, plus MENESE_SNS_INIT_YAML,
 //! MPV_SPLITTER_WASM, MPV_MOCKS_DIR, MPV_REPORT_JSON (optional).
+//! MPV_UPGRADE_FROM_WASM (optional): install that module first, and upgrade it to
+//! MPV_SPLITTER_WASM by an SNS UpgradeSnsControlledCanister proposal after the first period;
+//! every later check runs on the upgraded module.
 
 use candid::types::value::{IDLArgs, IDLValue};
 use candid::{CandidType, Decode, Deserialize, Encode, Nat, Principal, idl_hash};
@@ -305,14 +308,15 @@ fn neuron_hex(neuron: &sns_pb::Neuron) -> String {
     hex_of(&neuron.id.as_ref().unwrap().id)
 }
 
-fn splitter_config_text(shares: (u64, u64, u64, u64)) -> String {
+/// Shares in the order stakers, buy-back, DAO treasury, voters, private holders.
+fn splitter_config_text(shares: (u64, u64, u64, u64, u64)) -> String {
     format!(
-        "record {{ shares = record {{ stakersBps = {} : nat; buybackBps = {} : nat; daoBps = {} : nat; votersBps = {} : nat }}; \
+        "record {{ shares = record {{ stakersBps = {} : nat; buybackBps = {} : nat; daoBps = {} : nat; votersBps = {} : nat; shieldedBps = {} : nat }}; \
          periodSeconds = {DAY} : nat; cycleFloor = 1_000_000_000_000_000_000 : nat; cycleTarget = 1_000_000_000_000_000_000 : nat; \
          maxCyclesIcpPerPeriod = 100_000_000 : nat; buyMinE8s = 1_000_000 : nat; buyMaxE8s = 5_000_000 : nat; \
          buyDelayMinSeconds = 600 : nat; buyDelayMaxSeconds = 1_800 : nat; maxIcpE8sPerMenes = 2_000_000 : nat; \
          ballotReadSeconds = 600 : nat }}",
-        shares.0, shares.1, shares.2, shares.3
+        shares.0, shares.1, shares.2, shares.3, shares.4
     )
 }
 
@@ -357,6 +361,10 @@ struct Run {
     verified_periods: usize,
     /// Per verified period: (proposals shared, neurons credited a voter share).
     shared: BTreeMap<usize, (usize, usize)>,
+    /// The module to upgrade to by SNS proposal, when the run starts from an earlier one.
+    upgrade_to: Option<Vec<u8>>,
+    init_arg: Vec<u8>,
+    sns_root: Principal,
 }
 
 fn gz_or_panic(var: &str) -> Vec<u8> {
@@ -383,6 +391,8 @@ async fn install_icrc_ledger(pic: &PocketIc, symbol: &str, minter: Principal, fe
 async fn mpv_fee_splitter_against_the_sns() {
     let yaml_path = PathBuf::from(std::env::var("MENESE_SNS_INIT_YAML").expect("MENESE_SNS_INIT_YAML"));
     let splitter_wasm = std::fs::read(std::env::var("MPV_SPLITTER_WASM").expect("MPV_SPLITTER_WASM")).unwrap();
+    let upgrade_from = std::env::var("MPV_UPGRADE_FROM_WASM").ok().map(|p| std::fs::read(p).expect("MPV_UPGRADE_FROM_WASM"));
+    let installed_wasm = upgrade_from.clone().unwrap_or_else(|| splitter_wasm.clone());
     let mocks = PathBuf::from(std::env::var("MPV_MOCKS_DIR").expect("MPV_MOCKS_DIR"));
     let mock = |name: &str| std::fs::read(mocks.join(format!("{name}.wasm"))).unwrap();
     let mut checks = Checks::new();
@@ -463,13 +473,14 @@ async fn mpv_fee_splitter_against_the_sns() {
         "(record {{ icpLedger = principal \"{icp}\"; cmc = principal \"{}\"; snsWasm = principal \"{}\"; menesLedger = principal \"{menes}\"; \
          menesPool = principal \"{pool}\"; holderCanister = principal \"{holder_id}\"; ledgers = vec {{ record {{ zkLedger = principal \"{zk_icp}\"; token = principal \"{icp}\" }}; \
          record {{ zkLedger = principal \"{zk_btc}\"; token = principal \"{btc}\" }} }}; config = {} }})",
-        CYCLES_MINTING_CANISTER_ID.get().0, SNS_WASM_CANISTER_ID.get().0, splitter_config_text((6_500, 2_000, 1_000, 500))
+        CYCLES_MINTING_CANISTER_ID.get().0, SNS_WASM_CANISTER_ID.get().0, splitter_config_text((6_500, 2_000, 1_000, 500, 0))
     );
-    pic.install_canister(splitter, splitter_wasm.clone(), encode_or_panic(&init), Some(ROOT_CANISTER_ID.get().0)).await;
+    let init_arg = encode_or_panic(&init);
+    pic.install_canister(splitter, installed_wasm.clone(), init_arg.clone(), Some(ROOT_CANISTER_ID.get().0)).await;
     dapps.push(PrincipalId::from(splitter));
     csns.dapp_canisters = dapps.iter().map(|id| ic_nervous_system_proto::pb::v1::Canister { id: Some(*id) }).collect();
     let status = pic.canister_status(splitter, Some(ROOT_CANISTER_ID.get().0)).await.unwrap();
-    checks.eq("B0", "the installed module hash is the build's sha256 (what voters check)", status.module_hash.map(|h| hex_of(&h)), Some(hex_of(&ic_crypto_sha2::Sha256::hash(&splitter_wasm))));
+    checks.eq("B0", "the installed module hash is the given module's sha256 (what voters check)", status.module_hash.map(|h| hex_of(&h)), Some(hex_of(&ic_crypto_sha2::Sha256::hash(&installed_wasm))));
     for _ in 0..4 {
         pic.advance_time(Duration::from_secs(16)).await;
         pic.tick().await;
@@ -535,11 +546,130 @@ async fn mpv_fee_splitter_against_the_sns() {
     let mut run = Run {
         pic, checks, splitter, governance, btc, menes, zk_icp, zk_btc,
         holder: holder_id, payer: Principal::from(payer), minter, proxy, ballots: BTreeMap::new(), verified_periods: 0, shared: BTreeMap::new(),
+        upgrade_to: upgrade_from.is_some().then(|| splitter_wasm.clone()), init_arg, sns_root: Principal::from(sns.root.canister_id),
     };
     run.main_sequence(icp, sns.governance.canister_id).await;
 }
 
 impl Run {
+    /// What an upgrade must keep: the binding, every recorded period's split, the config, and
+    /// the books' claim and DAO lines. (The buy-back lines are left out: a buy may run while the
+    /// proposal executes.)
+    async fn digest(&self) -> String {
+        let b = query_or_panic(&self.pic, self.splitter, "getBinding", "()").await;
+        let n = self.period_count().await;
+        let periods = to_vec(&query_or_panic(&self.pic, self.splitter, "periods", &format!("(0 : nat, {n} : nat)")).await).clone();
+        let mut out = format!("binding {}\n", field(&b, "binding"));
+        for r in &periods {
+            for t in &to_vec(field(r, "totals")) {
+                out += &format!("period {} {} {:?}\n", to_u128(field(r, "index")), field(t, "token"),
+                    ["shareable", "stakers", "buyback", "dao", "voters"].map(|f| to_u128(field(t, f))));
+            }
+        }
+        let cfg = query_or_panic(&self.pic, self.splitter, "getConfig", "()").await;
+        let c = field(&cfg, "config");
+        let sh = field(c, "shares");
+        out += &format!("shares {:?}\n", ["stakersBps", "buybackBps", "daoBps", "votersBps"].map(|f| to_u128(field(sh, f))));
+        out += &format!("config {:?}\n", ["periodSeconds", "cycleFloor", "cycleTarget", "maxCyclesIcpPerPeriod", "buyMinE8s", "buyMaxE8s", "maxIcpE8sPerMenes", "ballotReadSeconds"].map(|f| to_u128(field(c, f))));
+        for line in &to_vec(&query_or_panic(&self.pic, self.splitter, "books", "()").await) {
+            out += &format!("books {} {:?}\n", field(line, "token"), ["owed", "daoReserve", "paidClaims", "paidTreasury"].map(|f| to_u128(field(line, f))));
+        }
+        out
+    }
+
+    /// Advance the clock in short steps, so root's background install finishes.
+    async fn settle(&self, steps: usize) {
+        for _ in 0..steps {
+            self.pic.advance_time(Duration::from_secs(1)).await;
+            self.pic.tick().await;
+        }
+    }
+
+    async fn module_hash(&self) -> Option<String> {
+        self.pic.canister_status(self.splitter, Some(self.sns_root)).await.unwrap().module_hash.map(|h| hex_of(&h))
+    }
+
+    /// Submit an upgrade of the splitter, vote it through, and wait for it to execute or fail.
+    async fn propose_upgrade(&self, voters: &[(sns_pb::NeuronId, PrincipalId)], wasm: &[u8], keep: bool) -> (u64, bool, String) {
+        let proposal = sns_pb::Proposal {
+            title: "Upgrade the fee splitter".to_string(),
+            summary: "The private holders' share and the deposit campaign.".to_string(),
+            url: String::new(),
+            action: Some(sns_pb::proposal::Action::UpgradeSnsControlledCanister(sns_pb::UpgradeSnsControlledCanister {
+                canister_id: Some(PrincipalId::from(self.splitter)),
+                new_canister_wasm: wasm.to_vec(),
+                canister_upgrade_arg: Some(self.init_arg.clone()),
+                mode: Some(3), // Upgrade
+                chunked_canister_wasm: None,
+                canister_upgrade_options: keep.then_some(sns_pb::upgrade_sns_controlled_canister::CanisterUpgradeOptions {
+                    skip_pre_upgrade: None,
+                    wasm_memory_persistence: Some(1), // Keep
+                }),
+            })),
+        };
+        let id = submit_and_vote(&self.pic, self.governance, voters, proposal).await.expect("upgrade proposal");
+        for _ in 0..240 {
+            self.pic.advance_time(Duration::from_secs(5)).await;
+            self.pic.tick().await;
+            let d = get_proposal(&self.pic, self.governance, id).await;
+            if d.executed_timestamp_seconds > 0 {
+                return (id, true, String::new());
+            }
+            if d.failed_timestamp_seconds > 0 {
+                return (id, false, format!("{:?}", d.failure_reason));
+            }
+        }
+        (id, false, "neither executed nor failed".to_string())
+    }
+
+    async fn upgrade_by_proposal(&mut self, voters: &[(sns_pb::NeuronId, PrincipalId)], new: Vec<u8>) {
+        let old_hash = self.module_hash().await;
+        let new_hash = hex_of(&ic_crypto_sha2::Sha256::hash(&new));
+        let before = self.digest().await;
+        // SNS root acknowledges change_canister and installs in the background, so governance
+        // marks a dapp upgrade executed once root has accepted it, whatever the install does.
+        // Without the persistence option the management canister refuses to upgrade a module
+        // with enhanced orthogonal persistence: the proposal reads executed, and the module and
+        // the state stay as they were. Only the module hash tells.
+        let (p0, done0, why0) = self.propose_upgrade(voters, &new, false).await;
+        // Like every proposal, its votes are shared by the splitter; the period checks track it.
+        self.ballots.insert(p0, BTreeMap::new());
+        self.settle(120).await;
+        let hash0 = self.module_hash().await;
+        self.checks.check(
+            "UG0",
+            "an upgrade proposal without wasm_memory_persistence is marked executed, yet the module and the state are unchanged",
+            done0 && hash0 == old_hash && self.digest().await == before,
+            format!("proposal {p0} executed={done0} {why0}; module {hash0:?}"),
+        );
+        let (p1, done1, why1) = self.propose_upgrade(voters, &new, true).await;
+        self.ballots.insert(p1, BTreeMap::new());
+        let mut hash1 = self.module_hash().await;
+        for _ in 0..120 {
+            if hash1.as_deref() == Some(new_hash.as_str()) {
+                break;
+            }
+            self.settle(1).await;
+            hash1 = self.module_hash().await;
+        }
+        self.checks.check("UG1", "the upgrade proposal with wasm_memory_persistence = keep is marked executed", done1, format!("proposal {p1} {why1}"));
+        self.checks.eq("UG2", "the module is now the new build (read from the IC)", hash1, Some(new_hash));
+        let after = self.digest().await;
+        self.checks.check("UG3", "binding, every recorded period, the config and the claim and DAO books kept exactly", after == before, if after == before { String::new() } else { format!("before:\n{before}\nafter:\n{after}") });
+        let cfg = query_or_panic(&self.pic, self.splitter, "getConfig", "()").await;
+        let books = to_vec(&query_or_panic(&self.pic, self.splitter, "books", "()").await).clone();
+        let fresh = to_u128(field(field(field(&cfg, "config"), "shares"), "shieldedBps")) == 0
+            && books.iter().all(|l| to_u128(field(l, "shieldedReserve")) == 0 && to_u128(field(l, "paidYield")) == 0 && to_opt(field(l, "yieldAccount")).is_none());
+        self.checks.check("UG4", "the new lines start empty: the private holders' share 0, its reserve and paid line 0, no yield account", fresh, "");
+        let periods_ok = {
+            let n = self.period_count().await;
+            to_vec(&query_or_panic(&self.pic, self.splitter, "periods", &format!("(0 : nat, {n} : nat)")).await)
+                .iter()
+                .all(|r| to_vec(field(r, "totals")).iter().all(|t| to_u128(field(t, "shielded")) == 0))
+        };
+        self.checks.check("UG5", "every period recorded before the upgrade shows a 0 private holders' share", periods_ok, "");
+    }
+
     async fn status(&self) -> IDLValue {
         query_or_panic(&self.pic, self.splitter, "status", "()").await
     }
@@ -752,12 +882,15 @@ impl Run {
         let minimum = sns::governance::get_nervous_system_parameters(&self.pic, governance_id).await.neuron_minimum_dissolve_delay_to_vote_seconds.unwrap();
         let voters = list_voters(&self.pic, governance_id, minimum).await;
         eprintln!("{} neurons may vote", voters.len());
+        if let Some(new) = self.upgrade_to.clone() {
+            self.upgrade_by_proposal(&voters, new).await;
+        }
         let register = sns_pb::Proposal {
             title: "Register the fee splitter's config function".to_string(),
             summary: "Lets the DAO change the fee splitter's shares, period and limits.".to_string(),
             url: String::new(),
             action: Some(sns_pb::proposal::Action::AddGenericNervousSystemFunction(sns_pb::NervousSystemFunction {
-                id: 1_000,
+                id: 1_100,
                 name: "fee splitter: update config".to_string(),
                 description: Some("dao_update_config".to_string()),
                 function_type: Some(sns_pb::nervous_system_function::FunctionType::GenericNervousSystemFunction(
@@ -797,20 +930,135 @@ impl Run {
         }
         self.checks.check("D1", "the DAO registered dao_update_config with its validator", executed, format!("proposal {p1}"));
 
+        // The yield account: the DAO registers the function, refuses an account the pool does not
+        // name, and sets the one it does.
+        let register_yield = sns_pb::Proposal {
+            title: "Register the fee splitter's yield account function".to_string(),
+            summary: "Lets the DAO name where the private holders' share is paid.".to_string(),
+            url: String::new(),
+            action: Some(sns_pb::proposal::Action::AddGenericNervousSystemFunction(sns_pb::NervousSystemFunction {
+                id: 1_101,
+                name: "fee splitter: set yield account".to_string(),
+                description: Some("dao_set_yield_account".to_string()),
+                function_type: Some(sns_pb::nervous_system_function::FunctionType::GenericNervousSystemFunction(
+                    sns_pb::nervous_system_function::GenericNervousSystemFunction {
+                        target_canister_id: Some(PrincipalId::from(self.splitter)),
+                        target_method_name: Some("dao_set_yield_account".to_string()),
+                        validator_canister_id: Some(PrincipalId::from(self.splitter)),
+                        validator_method_name: Some("validate_set_yield_account".to_string()),
+                        topic: Some(sns_pb::topics::Topic::ApplicationBusinessLogic),
+                    },
+                )),
+            })),
+        };
+        let p3 = submit_and_vote(&self.pic, self.governance, &voters, register_yield).await.expect("register yield proposal");
+        self.ballots.insert(p3, BTreeMap::new());
+        let mut executed = false;
+        for _ in 0..(8 * 24) {
+            self.hour(icp, governance_id).await;
+            if get_proposal(&self.pic, self.governance, p3).await.executed_timestamp_seconds > 0 { executed = true; break; }
+        }
+        self.checks.check("D6", "the DAO registered dao_set_yield_account with its validator", executed, format!("proposal {p3}"));
+        // The campaign's two functions, as proposals 4 and 5 register them, at the ids the
+        // proposals use (1100-1103, clear of the swap package's 1000-1016).
+        for (id, method, validator, check) in [(1_102u64, "dao_open_campaign", "validate_open_campaign", "D11"), (1_103u64, "dao_close_campaign", "validate_close_campaign", "D12")] {
+            let reg = sns_pb::Proposal {
+                title: format!("Register the fee splitter method {method}"),
+                summary: format!("Lets the DAO call the fee splitter's {method}."),
+                url: String::new(),
+                action: Some(sns_pb::proposal::Action::AddGenericNervousSystemFunction(sns_pb::NervousSystemFunction {
+                    id,
+                    name: format!("fee splitter: {method}"),
+                    description: Some(method.to_string()),
+                    function_type: Some(sns_pb::nervous_system_function::FunctionType::GenericNervousSystemFunction(
+                        sns_pb::nervous_system_function::GenericNervousSystemFunction {
+                            target_canister_id: Some(PrincipalId::from(self.splitter)),
+                            target_method_name: Some(method.to_string()),
+                            validator_canister_id: Some(PrincipalId::from(self.splitter)),
+                            validator_method_name: Some(validator.to_string()),
+                            topic: Some(sns_pb::topics::Topic::ApplicationBusinessLogic),
+                        },
+                    )),
+                })),
+            };
+            let pr = submit_and_vote(&self.pic, self.governance, &voters, reg).await.expect("register campaign function");
+            self.ballots.insert(pr, BTreeMap::new());
+            let mut executed = false;
+            for _ in 0..(8 * 24) {
+                self.hour(icp, governance_id).await;
+                if get_proposal(&self.pic, self.governance, pr).await.executed_timestamp_seconds > 0 { executed = true; break; }
+            }
+            self.checks.check(check, &format!("the DAO registered {method} with its validator, as function {id}"), executed, format!("proposal {pr}"));
+        }
+        {
+            // The four functions as governance lists them: each id with its method and validator.
+            let listed = query_or_panic(&self.pic, self.governance, "list_nervous_system_functions", "()").await;
+            let fns = to_vec(field(&listed, "functions"));
+            let want = [(1_100u128, "dao_update_config", "validate_update_config"), (1_101, "dao_set_yield_account", "validate_set_yield_account"), (1_102, "dao_open_campaign", "validate_open_campaign"), (1_103, "dao_close_campaign", "validate_close_campaign")];
+            let all = want.iter().all(|(id, m, v)| {
+                fns.iter().any(|f| to_u128(field(f, "id")) == *id && {
+                    let t = format!("{f}");
+                    t.contains(&format!("\"{m}\"")) && t.contains(&format!("\"{v}\"")) && t.contains(&self.splitter.to_text())
+                })
+            });
+            let none_in_swap_range = fns.iter().all(|f| !(1_000..=1_016).contains(&to_u128(field(f, "id"))));
+            self.checks.check("D13", "governance lists the four splitter functions at 1100-1103, each with its method and validator on the splitter, and none in 1000-1016", all && none_in_swap_range, format!("{} functions", fns.len()));
+        }
+        let named = query_or_panic(&self.pic, self.zk_icp, "yield_account", "()").await;
+        let yield_sub: Vec<u8> = match to_opt(field(&named, "subaccount")) {
+            Some(IDLValue::Blob(b)) => b.clone(),
+            Some(IDLValue::Vec(v)) => v.iter().map(|x| match x { IDLValue::Nat8(n) => *n, _ => panic!("subaccount byte") }).collect(),
+            other => panic!("the pool's yield account has no subaccount: {other:?}"),
+        };
+        let blob = |b: &[u8]| b.iter().map(|x| format!("\\{x:02x}")).collect::<String>();
+        let setting = |sub: &[u8]| format!("(record {{ token = principal \"{icp}\"; to = opt record {{ owner = principal \"{}\"; subaccount = opt blob \"{}\" }} }})", self.zk_icp, blob(sub));
+        let wrong = sns_pb::Proposal {
+            title: "A yield account the pool does not name".to_string(), summary: "Refused by the validator.".to_string(), url: String::new(),
+            action: Some(sns_pb::proposal::Action::ExecuteGenericNervousSystemFunction(sns_pb::ExecuteGenericNervousSystemFunction {
+                function_id: 1_101, payload: encode_or_panic(&setting(&[3u8; 32])),
+            })),
+        };
+        let refused = submit_and_vote(&self.pic, self.governance, &voters, wrong).await;
+        self.checks.check("D7", "governance refuses a yield account the pool does not name", refused.as_ref().is_err_and(|e| e.contains("another account")), format!("{refused:?}"));
+        let set = sns_pb::Proposal {
+            title: "Pay the private holders' ICP share to the pool".to_string(), summary: "The account the pool names.".to_string(), url: String::new(),
+            action: Some(sns_pb::proposal::Action::ExecuteGenericNervousSystemFunction(sns_pb::ExecuteGenericNervousSystemFunction {
+                function_id: 1_101, payload: encode_or_panic(&setting(&yield_sub)),
+            })),
+        };
+        let p4 = submit_and_vote(&self.pic, self.governance, &voters, set).await.expect("yield proposal");
+        self.ballots.insert(p4, BTreeMap::new());
+        let mut executed = false;
+        for _ in 0..(8 * 24) {
+            self.hour(icp, governance_id).await;
+            if get_proposal(&self.pic, self.governance, p4).await.executed_timestamp_seconds > 0 { executed = true; break; }
+        }
+        let books = to_vec(&query_or_panic(&self.pic, self.splitter, "books", "()").await).clone();
+        let icp_line = books.iter().find(|b| matches!(field(b, "token"), IDLValue::Principal(p) if *p == icp)).expect("books line").clone();
+        let set_to = to_opt(field(&icp_line, "yieldAccount")).cloned();
+        self.checks.check(
+            "D8",
+            "the DAO set the ICP yield account to the one the pool names",
+            executed && set_to.as_ref().is_some_and(|a| matches!(field(a, "owner"), IDLValue::Principal(p) if *p == self.zk_icp)),
+            format!("proposal {p4}; {set_to:?}"),
+        );
+        let yield_before = balance(&self.pic, icp, self.zk_icp, Some(&yield_sub)).await;
+        self.checks.eq("D8b", "the pool's yield account holds nothing before the share changes", yield_before, 0);
+
         // A share change the validator refuses never reaches a vote.
         let bad = sns_pb::Proposal {
             title: "Bad shares".to_string(), summary: "Shares that do not add up.".to_string(), url: String::new(),
             action: Some(sns_pb::proposal::Action::ExecuteGenericNervousSystemFunction(sns_pb::ExecuteGenericNervousSystemFunction {
-                function_id: 1_000, payload: encode_or_panic(&format!("({})", splitter_config_text((5_000, 3_000, 1_500, 400)))),
+                function_id: 1_100, payload: encode_or_panic(&format!("({})", splitter_config_text((5_000, 3_000, 1_500, 400, 0)))),
             })),
         };
         let refused = submit_and_vote(&self.pic, self.governance, &voters, bad).await;
         self.checks.check("D2", "governance refuses a proposal the splitter's validator rejects", refused.as_ref().is_err_and(|e| e.contains("10,000")), format!("{refused:?}"));
 
         let change = sns_pb::Proposal {
-            title: "Shares 50/30/15/5".to_string(), summary: "More to the buy-back.".to_string(), url: String::new(),
+            title: "Shares 65/20/0/5/10".to_string(), summary: "The DAO's 10% to private holders.".to_string(), url: String::new(),
             action: Some(sns_pb::proposal::Action::ExecuteGenericNervousSystemFunction(sns_pb::ExecuteGenericNervousSystemFunction {
-                function_id: 1_000, payload: encode_or_panic(&format!("({})", splitter_config_text((5_000, 3_000, 1_500, 500)))),
+                function_id: 1_100, payload: encode_or_panic(&format!("({})", splitter_config_text((6_500, 2_000, 0, 500, 1_000)))),
             })),
         };
         let p2 = submit_and_vote(&self.pic, self.governance, &voters, change).await.expect("share proposal");
@@ -821,7 +1069,8 @@ impl Run {
             if get_proposal(&self.pic, self.governance, p2).await.executed_timestamp_seconds > 0 { executed = true; break; }
         }
         let cfg = query_or_panic(&self.pic, self.splitter, "getConfig", "()").await;
-        self.checks.check("D3", "the DAO's proposal changed the shares", executed && to_u128(field(field(field(&cfg, "config"), "shares"), "buybackBps")) == 3_000, format!("proposal {p2}"));
+        let sh = field(field(&cfg, "config"), "shares");
+        self.checks.check("D3", "the DAO's proposal changed the shares to 65/20/0/5/10", executed && to_u128(field(sh, "daoBps")) == 0 && to_u128(field(sh, "shieldedBps")) == 1_000 && to_u128(field(sh, "buybackBps")) == 2_000, format!("proposal {p2}"));
         let changed_at = self.period_count().await;
         while self.verified_periods < changed_at + 2 {
             self.hour(icp, governance_id).await;
@@ -829,7 +1078,45 @@ impl Run {
         let later = to_vec(&query_or_panic(&self.pic, self.splitter, "periods", &format!("({} : nat, 1 : nat)", changed_at + 1)).await)[0].clone();
         let t = period_totals(&later, icp);
         let s = to_u128(field(&t, "shareable"));
-        self.checks.eq("D4", "the next period splits 50/30/15/5", (to_u128(field(&t, "buyback")), to_u128(field(&t, "dao")), to_u128(field(&t, "voters"))), (s * 3_000 / 10_000, s * 1_500 / 10_000, s * 500 / 10_000));
+        self.checks.eq(
+            "D4",
+            "the next period splits 65/20/0/5/10 (buy-back, DAO, voters, private holders)",
+            (to_u128(field(&t, "buyback")), to_u128(field(&t, "dao")), to_u128(field(&t, "voters")), to_u128(field(&t, "shielded"))),
+            (s * 2_000 / 10_000, 0, s * 500 / 10_000, s * 1_000 / 10_000),
+        );
+        // The private holders' share, end to end: every period's ICP share reached the account the
+        // pool names (the real ICP ledger), less one fee; ckBTC, with no yield account, stays in
+        // its reserve.
+        while to_bool(field(&query_or_panic(&self.pic, self.splitter, "status", "()").await, "active")) {
+            self.hour(icp, governance_id).await;
+        }
+        let count = self.period_count().await;
+        let all = to_vec(&query_or_panic(&self.pic, self.splitter, "periods", &format!("(0 : nat, {count} : nat)")).await).clone();
+        // What leaves the splitter for a period is its whole share (the paid counters count the
+        // splitter's own debit, fee included, as `paidTreasury` does); the pool receives it less
+        // one fee.
+        let (mut debit_icp, mut want_icp, mut want_btc, mut paid_periods) = (0u128, 0u128, 0u128, 0usize);
+        for r in &all {
+            let si = to_u128(field(&period_totals(r, icp), "shielded"));
+            if si > ICP_FEE { debit_icp += si; want_icp += si - ICP_FEE; paid_periods += 1; }
+            want_btc += to_u128(field(&period_totals(r, self.btc), "shielded"));
+        }
+        let books = to_vec(&query_or_panic(&self.pic, self.splitter, "books", "()").await).clone();
+        let line = |t: Principal| books.iter().find(|b| matches!(field(b, "token"), IDLValue::Principal(p) if *p == t)).expect("books line").clone();
+        let (bi, bb) = (line(icp), line(self.btc));
+        let got = balance(&self.pic, icp, self.zk_icp, Some(&yield_sub)).await;
+        self.checks.check(
+            "D9",
+            "the private holders' ICP share reached the pool's yield account on the ICP ledger: received == every period's share less one fee; the splitter's paid line == every period's share; nothing left in the reserve",
+            paid_periods >= 2 && got == want_icp && to_u128(field(&bi, "paidYield")) == debit_icp && to_u128(field(&bi, "shieldedReserve")) == 0,
+            format!("{paid_periods} periods; ledger {got} want {want_icp}; paid {} want {debit_icp}; reserve {}", to_u128(field(&bi, "paidYield")), to_u128(field(&bi, "shieldedReserve"))),
+        );
+        self.checks.check(
+            "D10",
+            "ckBTC has no yield account: its private holders' share is all in its reserve, none paid",
+            want_btc > 0 && to_u128(field(&bb, "shieldedReserve")) == want_btc && to_u128(field(&bb, "paidYield")) == 0,
+            format!("reserve {}, want {want_btc}", to_u128(field(&bb, "shieldedReserve"))),
+        );
         // Both proposals close (4-day voting period) and their votes are shared in a later period.
         let mut assigned = BTreeMap::<u64, usize>::new();
         for _ in 0..(10 * 24) {

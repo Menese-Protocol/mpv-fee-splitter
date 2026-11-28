@@ -15,6 +15,7 @@ import Iter "mo:core/Iter";
 import Blob "mo:core/Blob";
 import Nat8 "mo:core/Nat8";
 import T "../src/Types";
+import IC "mo:core/InternetComputer";
 
 persistent actor class MockSns(init : { ledger : Principal }) = this {
 
@@ -121,6 +122,8 @@ persistent actor class MockSns(init : { ledger : Principal }) = this {
   };
 
   // ── As governance, executing adopted proposals ────────────────────────────────────
+  /// Any governance call, as raw candid: the splitter sees governance as the caller.
+  public shared func execRaw(s : Principal, method : Text, arg : Blob) : async Blob { await IC.call(s, method, arg) };
   public shared func execUpdateConfig(s : Principal, c : T.Config) : async () { await (actor (Principal.toText(s)) : Splitter).dao_update_config(c) };
   public shared func execAddLedger(s : Principal, l : T.FeeLedger) : async () { await (actor (Principal.toText(s)) : Splitter).dao_add_ledger(l) };
   public shared func execRemoveLedger(s : Principal, z : Principal) : async () { await (actor (Principal.toText(s)) : Splitter).dao_remove_ledger(z) };

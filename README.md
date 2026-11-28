@@ -3,18 +3,23 @@
 The canister that takes in the fees earned by the shielded ledgers of the Menese Privacy
 DAO (MPV) and shares them out, each period, the way the DAO decides.
 
-| Share | Goes to |
-|---:|---|
-| 65% | MPV stakers, by voting power |
-| 20% | buying MENES on the MENES/ICP pool and burning it |
-| 10% | the DAO treasury |
-| 5% | neurons that voted in the period, by the voting power they used |
+| Share | Goes to | At installation |
+|---|---|---:|
+| stakers | MPV stakers, by voting power | 65% |
+| buy-back | buying MENES on the MENES/ICP pool and burning it | 20% |
+| DAO | the DAO treasury | 10% |
+| voters | neurons that voted in the period, by the voting power they used | 5% |
+| private holders | the shielded ledgers, behind their private balances | 0% |
 
 Before anything is shared, the splitter tops up the cycles of every DAO canister through
 the cycles minting canister.
 
 Neurons the holder canister still holds for MENES holders earn nothing; a holder's neurons
 earn from the moment they are handed over.
+
+The DAO can also open a one-time deposit campaign. A fixed number of seats, one per
+principal, deposit ICP for a lock. At the end of the lock, the deposit and a bonus from a
+budget the DAO sent are shielded into the ICP shielded ledger as the depositor's own notes.
 
 Stakers and voters claim what they have earned: anyone holding the Disburse or
 DisburseMaturity permission on a neuron can claim its balance in ICP or ckBTC, to an
@@ -34,7 +39,7 @@ account of their choosing.
 
 | File | What it holds |
 |---|---|
-| `docs/DESIGN.md` | how a period, claims, the buy-back and the books work |
+| `docs/DESIGN.md` | how a period, claims, the buy-back, the private holders' share, the deposit campaign, the books and upgrades work |
 | `docs/LEDGER-PATCH.md` | the change to the shielded ledgers that lets the splitter collect their fees |
 | `docs/AUDIT.md` | the properties the splitter holds, and the checks and planted faults that prove each |
 | `docs/VERIFY.md` | every test layer, its results and how to run it |
